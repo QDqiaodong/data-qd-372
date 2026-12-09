@@ -12,6 +12,17 @@ class ArrayError(ValueError):
     pass
 
 
+class ExportError(ValueError):
+    """A reviewed window could not be issued.
+
+    ``code`` is one of ``missing``, ``approval`` and ``range``.
+    """
+
+    def __init__(self, code, message=None):
+        self.code = code
+        super().__init__(message if message is not None else code)
+
+
 def exact(stream, size):
     data = bytearray()
     while len(data) < size:
@@ -77,3 +88,19 @@ class Array:
     def _line(self, start, count):
         self.stream.seek(self.offset + start * self.size)
         return tuple(value for value, in struct.iter_unpack(self.fmt, exact(self.stream, count * self.size)))
+
+
+def __getattr__(name):
+    # Compatibility entry point for callers that import the survey API from
+    # the original NPY reader module.  The lazy import also avoids a cycle.
+    if name == "SurveyPair":
+        import sys
+        from pathlib import Path
+
+        project_directory = str(Path(__file__).resolve().parent)
+        if project_directory not in sys.path:
+            sys.path.insert(0, project_directory)
+        from survey_pair import SurveyPair
+
+        return SurveyPair
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
