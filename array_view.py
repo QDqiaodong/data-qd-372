@@ -1,10 +1,15 @@
 """Read rectangular windows of fixed-width integers from a seekable NPY file."""
+import array
 import ast
 import contextlib
+import heapq
 import json
+import mmap
 import os
 import re
+import stat
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -22,8 +27,24 @@ CURRENT_FILENAME = "current.json"
 META_FILENAME = "grid-store.json"
 OPERATION_LOCK_FILENAME = "op.lock"
 
+EXPORT_DIRECTORY = "exports"
+MAX_EXPORTS = 8
+# Rows are generated in small C-order chunks; corrections are pre-grouped so
+# only one chunk's notes need to be decoded at a time.
+EXPORT_CHUNK_ROWS = 16
+# The first delivery checkpoint covers exactly this many rows (or all rows in
+# a smaller grid) and is taken before the output becomes public.
+EXPORT_CHECKPOINT_ROWS = 256
+_EXPORT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
 _BATCH_MAGIC = b"GVB1"
 _BATCH_HEADER = struct.Struct("<4sBBBI")
+_EXPORT_LOCK_FILENAME = "export.lock"
+# Corrections are merged externally so no revision's full override set is
+# ever held in memory: one sorted run per commit, and 64-way fan-in merges.
+_SORT_INPUT_RECORDS = 1024
+_MERGE_FAN_IN = 64
+_EXPORT_TYPECODES = {1: "b", 2: "h", 4: "i", 8: "q"}
 _SNAPSHOT_MAGIC = b"GSS1"
 _SNAPSHOT_HEADER = struct.Struct("<4sBBQQ")
 _COORDINATE_STRUCT = struct.Struct("<I")
@@ -34,9 +55,11 @@ class ArrayError(ValueError):
 
 
 class ExportError(ValueError):
-    """A reviewed window could not be issued.
+    """A reviewed window could not be issued, or an export was refused.
 
-    ``code`` is one of ``missing``, ``approval`` and ``range``.
+    ``code`` is one of ``missing``, ``approval``, ``range`` for reviewed
+    windows, or ``destination_changed`` when a delivery destination no longer
+    matches the file pinned when the export began.
     """
 
     def __init__(self, code, message=None):
@@ -137,9 +160,9 @@ def _fsync_directory(path):
         pass
 
 
-def _write_json_atomic(path, value):
+def _write_json_atomic(path, value, prefix=".tmp-", suffix=".json"):
     directory = os.path.dirname(os.path.abspath(path))
-    fd, temporary = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=directory)
+    fd, temporary = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory)
     try:
         with os.fdopen(fd, "wb") as stream:
             payload = json.dumps(value, separators=(",", ":"), sort_keys=True).encode("ascii")
@@ -384,6 +407,333 @@ def _load_corrections(
     return overrides
 
 
+def _valid_export_id(export_id):
+    return type(export_id) is str and _EXPORT_ID_RE.fullmatch(export_id) is not None
+
+
+def _capture_identity(path):
+    """Return a comparable identity for ``path``'s regular-file version.
+
+    The identity covers a regular file's device, inode, size and modification
+    time.  A missing path, a directory, or any other non-regular entry is
+    represented as absent, so a receiver who replaces the destination with a
+    directory is detected as a change.
+    """
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return {"kind": "absent"}
+    except OSError:
+        return {"kind": "absent"}
+    except TypeError:
+        return {"kind": "absent"}
+    if not stat.S_ISREG(info.st_mode):
+        return {"kind": "absent"}
+    return {
+        "kind": "file",
+        "dev": info.st_dev,
+        "ino": info.st_ino,
+        "size": info.st_size,
+        "mtime_ns": info.st_mtime_ns,
+    }
+
+
+def _npy_header(dtype, rows, columns):
+    """Build an NPY 1.0 header for a C-order array using ``dtype``."""
+    specification = repr(
+        {
+            "descr": dtype,
+            "fortran_order": False,
+            "shape": (rows, columns),
+        }
+    )
+    specification_bytes = specification.encode("ascii")
+    padding = b" " * (-(8 + 2 + len(specification_bytes) + 1) % 64)
+    return (
+        b"\x93NUMPY"
+        + b"\x01\x00"
+        + len(specification_bytes + padding + b"\n").to_bytes(2, "little")
+        + specification_bytes
+        + padding
+        + b"\n"
+    )
+
+
+def _read_export_owner(path):
+    try:
+        with open(path, "rb") as stream:
+            owner = json.loads(stream.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return owner if isinstance(owner, dict) else None
+
+
+def _try_export_lock(state_dir):
+    """Acquire the single in-flight export lock, or return ``None``.
+
+    A lock whose owner is still alive (or whose inode lock is still held on
+    platforms without ``/proc``) blocks another export.  A lock left by a
+    killed process is stale and is reclaimed.  The function never waits;
+    callers report a busy lock immediately.
+    """
+    path = os.path.join(state_dir, _EXPORT_LOCK_FILENAME)
+    for _ in range(3):
+        try:
+            descriptor = os.open(
+                path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600
+            )
+        except FileExistsError:
+            if _export_lock_is_active(path):
+                return None
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            continue
+
+        try:
+            owner = {
+                "pid": os.getpid(),
+                "start": _process_start_time(os.getpid()),
+            }
+            _write_all(
+                descriptor,
+                json.dumps(owner, separators=(",", ":")).encode("ascii"),
+            )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            raise
+        return descriptor
+    return None
+
+
+def _export_lock_is_active(path):
+    owner = _read_export_owner(path)
+    if owner is not None and _pid_is_alive(owner.get("pid"), owner.get("start")):
+        return True
+    # On systems where the declared owner cannot be inspected, an inode level
+    # lock tells us that some live process still holds the lock.
+    try:
+        descriptor = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
+
+
+def _release_export_lock(descriptor, state_dir):
+    path = os.path.join(state_dir, _EXPORT_LOCK_FILENAME)
+    with contextlib.suppress(OSError):
+        os.close(descriptor)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def _export_value_character(itemsize, signed):
+    character = _EXPORT_TYPECODES[itemsize]
+    return character if signed else character.upper()
+
+
+def _export_little_format(itemsize, signed):
+    """Return the NPY dtype for a ``<``-ordered integer of ``itemsize``."""
+    if itemsize == 1:
+        return "|" + ("i" if signed else "u") + "1"
+    return "<" + ("i" if signed else "u") + str(itemsize)
+
+
+def _read_export_json(path, default=None):
+    try:
+        with open(path, "rb") as stream:
+            return json.loads(stream.read().decode("utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ArrayError("invalid export journal") from exc
+
+
+def _write_export_json(path, value):
+    """Atomically replace a journal without temporary names reclaim scrubs."""
+    directory = os.path.dirname(os.path.abspath(path))
+    temporary = path + ".next"
+    with open(temporary, "wb") as stream:
+        payload = json.dumps(value, separators=(",", ":"), sort_keys=True).encode("ascii")
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    _fsync_directory(directory)
+
+
+def _iter_source_records(path, snapshot, itemsize, value_format):
+    """Stream ``(coordinate, value)`` notes from one committed artifact.
+
+    The source format stores coordinates little-endian and values in the
+    baseline's own byte order and width; values are decoded to exact Python
+    integers without materializing the whole artifact.
+    """
+    try:
+        stream = open(path, "rb")
+    except OSError as exc:
+        raise ArrayError(f"missing correction artifact: {path}") from exc
+    try:
+        if snapshot:
+            header = exact(stream, _SNAPSHOT_HEADER.size)
+            magic, version, header_itemsize, revision, count = _SNAPSHOT_HEADER.unpack(header)
+            if (
+                magic != _SNAPSHOT_MAGIC
+                or version != 1
+                or header_itemsize != itemsize
+            ):
+                raise ArrayError(f"invalid correction snapshot: {path}")
+            record_size = 4 + itemsize
+        else:
+            header = exact(stream, _BATCH_HEADER.size)
+            magic, version, count, header_itemsize, record_bytes = _BATCH_HEADER.unpack(header)
+            if (
+                magic != _BATCH_MAGIC
+                or version != 1
+                or header_itemsize != itemsize
+                or record_bytes != count * (4 + itemsize)
+            ):
+                raise ArrayError(f"invalid correction batch: {path}")
+            record_size = 4 + itemsize
+
+        for _ in range(count):
+            record = stream.read(record_size)
+            if len(record) != record_size:
+                raise ArrayError(f"truncated correction artifact: {path}")
+            coordinate = _COORDINATE_STRUCT.unpack_from(record)[0]
+            value = struct.unpack_from(value_format, record, 4)[0]
+            yield coordinate, value
+    finally:
+        stream.close()
+
+
+class _CorrectionStream:
+    """Sequential reader over the consolidated, coordinate-sorted notes.
+
+    The file stores ``<I`` coordinate, a source rank used only during merging,
+    and the value in the baseline's byte order and width.
+    """
+
+    __slots__ = ("_stream", "_record", "_buffer", "_offset", "_pending")
+
+    def __init__(self, path, itemsize, signed):
+        self._stream = open(path, "rb")
+        self._record = struct.Struct(
+            "<IQ" + _export_value_character(itemsize, signed)
+        )
+        self._buffer = b""
+        self._offset = 0
+        self._pending = None
+
+    def _advance(self):
+        while True:
+            if self._offset < len(self._buffer):
+                coordinate, _source, value = self._record.unpack_from(
+                    self._buffer, self._offset
+                )
+                self._offset += self._record.size
+                return (coordinate, value)
+            self._buffer = self._stream.read(self._record.size * 1024)
+            self._offset = 0
+            if not self._buffer:
+                return None
+
+    def peek(self):
+        if self._pending is None:
+            self._pending = self._advance()
+        return self._pending
+
+    def pop(self):
+        record = self.peek()
+        self._pending = None
+        return record
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self._stream.close()
+
+
+def _iter_run(path, record_struct):
+    with open(path, "rb") as stream:
+        while True:
+            chunk = stream.read(record_struct.size * 512)
+            if not chunk:
+                return
+            if len(chunk) % record_struct.size:
+                raise ArrayError("invalid intermediate correction run")
+            for offset in range(0, len(chunk), record_struct.size):
+                yield record_struct.unpack_from(chunk, offset)
+
+
+def _write_run(path, records, record_struct):
+    with open(path, "wb") as stream:
+        payload = bytearray()
+        for record in records:
+            payload.extend(record_struct.pack(*record))
+            if len(payload) >= 65536:
+                stream.write(payload)
+                payload.clear()
+        if payload:
+            stream.write(payload)
+
+
+def _merge_runs(paths, destination, record_struct):
+    """Merge sorted runs, preferring higher source order on equal coordinates."""
+    iterators = [_iter_run(path, record_struct) for path in paths]
+    heap = []
+    for index, iterator in enumerate(iterators):
+        record = next(iterator, None)
+        if record is not None:
+            coordinate, source, value = record
+            heapq.heappush(heap, (coordinate, -source, index, value))
+    with open(destination, "wb") as stream:
+        payload = bytearray()
+        previous = None
+        while heap:
+            coordinate, negative_source, index, value = heapq.heappop(heap)
+            following = next(iterators[index], None)
+            if following is not None:
+                following_coordinate, following_source, following_value = following
+                heapq.heappush(
+                    heap,
+                    (
+                        following_coordinate,
+                        -following_source,
+                        index,
+                        following_value,
+                    ),
+                )
+            if coordinate == previous:
+                continue
+            previous = coordinate
+            payload.extend(
+                record_struct.pack(coordinate, -negative_source, value)
+            )
+            if len(payload) >= 65536:
+                stream.write(payload)
+                payload.clear()
+        if payload:
+            stream.write(payload)
+
+
 class GridView:
     """A fixed-revision read view over the immutable NPY baseline."""
 
@@ -501,11 +851,13 @@ class GridStore:
         self._batch_directory = os.path.join(self._state_dir, BATCH_DIRECTORY)
         self._snapshot_directory = os.path.join(self._state_dir, SNAPSHOT_DIRECTORY)
         self._view_directory = os.path.join(self._state_dir, VIEW_DIRECTORY)
+        self._export_directory = os.path.join(self._state_dir, EXPORT_DIRECTORY)
 
         os.makedirs(self._state_dir, exist_ok=True)
         os.makedirs(self._batch_directory, exist_ok=True)
         os.makedirs(self._snapshot_directory, exist_ok=True)
         os.makedirs(self._view_directory, exist_ok=True)
+        os.makedirs(self._export_directory, exist_ok=True)
 
         with open(self._base_path, "rb") as base_stream:
             base_array = Array(base_stream)
@@ -516,6 +868,7 @@ class GridStore:
         self._fortran = base_array.fortran
         self._value_format = base_array.fmt
         self._itemsize = base_array.size
+        self._payload_offset = base_array.offset
         self._signed_integer = self._dtype[1] == "i"
         value_bits = self._itemsize * 8
         if self._signed_integer:
@@ -780,6 +1133,21 @@ class GridStore:
             raise
         _fsync_directory(directory)
 
+    def _export_protected_paths(self, protected):
+        """Protect the correction artifacts every registered export needs."""
+        for export_id in self._export_ids():
+            record = self._export_record_or_empty(export_id)
+            if record is None or record.get("state") != "pinned":
+                continue
+            for path, _snapshot in self._export_sources(record):
+                protected.add(_canonical(path))
+
+    def _export_record_or_empty(self, export_id):
+        try:
+            return self._export_record(export_id)
+        except ArrayError:
+            return None
+
     def _registry_protected_paths(self, registry, protected):
         revision = registry.get("revision")
         if type(revision) is not int or revision < 0:
@@ -825,6 +1193,15 @@ class GridStore:
 
     def _remove_temporary_files(self):
         for root, directory_names, file_names in os.walk(self._state_dir):
+            # Export scratch files belong to a delivery which may be paused at
+            # a checkpoint and resumed after this maintenance pass; reclaim
+            # never removes them.
+            if os.path.abspath(root) == os.path.abspath(self._export_directory) or (
+                os.path.abspath(root).startswith(
+                    os.path.abspath(self._export_directory) + os.sep
+                )
+            ):
+                continue
             for name in file_names:
                 if name.endswith(".tmp") or (
                     name.startswith(".") and name != OPERATION_LOCK_FILENAME
@@ -883,6 +1260,7 @@ class GridStore:
                     _write_json_atomic(self._current_path, current)
 
             protected = {_canonical(self._current_path)}
+            self._export_protected_paths(protected)
             current_snapshot = _valid_snapshot_descriptor(
                 current.get("snapshot"), current_revision, self._state_dir
             )
@@ -925,6 +1303,488 @@ class GridStore:
             _fsync_directory(self._view_directory)
 
         return None
+
+    def export_npy(self, export_id, target, *, checkpoint=None):
+        """Publish one pinned, complete, committed revision as an NPY file.
+
+        The first call for ``export_id`` pins the current committed revision
+        and its destination identity.  The call returns the pinned revision
+        after the finished NPY has atomically replaced ``target``.
+
+        Work is recorded under the export's own directory, so a later call
+        with the same ``export_id`` and the same ``target`` continues an
+        interrupted delivery.  An interrupted delivery never leaves a partial
+        destination: the finished NPY is published in one ``os.replace``
+        only after every row has been written, and only if the destination
+        still matches the identity captured when the revision was pinned.
+
+        When ``checkpoint`` is provided it is invoked once per actual delivery
+        attempt, after exactly ``min(256, rows)`` finished rows are durable and
+        before anything is made public.  It receives ``(revision, rows)``.  A
+        callback exception propagates unchanged, the delivery remains
+        resumable, and the destination is not touched.  A delivery which
+        discovers the destination changed, or which only replays an
+        already-successful export, does not invoke the callback.
+        """
+        if not _valid_export_id(export_id):
+            raise ArrayError(
+                "export_id must be 1-64 ASCII letters, digits, '_' or '-'"
+            )
+        try:
+            target_path = os.fspath(target)
+        except TypeError as exc:
+            raise ArrayError("target must be a filesystem path") from exc
+        if type(target_path) is not str or not target_path:
+            raise ArrayError("target must be an absolute path")
+        if not os.path.isabs(target_path):
+            raise ArrayError("target must be an absolute path")
+        target_path = os.path.abspath(target_path)
+        try:
+            os.lstat(target_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ArrayError("target path cannot be inspected") from exc
+        else:
+            try:
+                if not stat.S_ISREG(os.stat(target_path).st_mode):
+                    raise ArrayError("target must be a regular file or absent")
+            except FileNotFoundError:
+                pass
+        if checkpoint is not None and not callable(checkpoint):
+            raise ArrayError("checkpoint must be callable")
+
+        lock_descriptor = _try_export_lock(self._state_dir)
+        if lock_descriptor is None:
+            raise ArrayError("another export is still in progress")
+        try:
+            record = self._export_record(export_id)
+            if record is not None:
+                if record.get("target") != target_path:
+                    raise ArrayError(
+                        "this export_id is already registered for another target"
+                    )
+                if record.get("state") == "done":
+                    return record.get("revision")
+            return self._deliver_export(
+                export_id, target_path, record, checkpoint
+            )
+        finally:
+            _release_export_lock(lock_descriptor, self._state_dir)
+
+    # ------------------------------------------------------------------
+    # Export journal
+    # ------------------------------------------------------------------
+
+    def _export_dir(self, export_id):
+        return os.path.join(self._export_directory, export_id)
+
+    def _export_journal_path(self, export_id):
+        return os.path.join(self._export_dir(export_id), "journal.json")
+
+    def _export_record(self, export_id):
+        record = _read_export_json(self._export_journal_path(export_id))
+        if record is None:
+            return None
+        if (
+            not isinstance(record, dict)
+            or record.get("id") != export_id
+            or record.get("state")
+            not in ("pinned", "publishing", "done", "blocked")
+            or type(record.get("revision")) is not int
+            or type(record.get("target")) is not str
+            or not isinstance(record.get("destination"), dict)
+            or type(record.get("bytes")) is not int
+        ):
+            raise ArrayError("invalid export journal")
+        return record
+
+    def _export_ids(self):
+        try:
+            names = os.listdir(self._export_directory)
+        except FileNotFoundError:
+            return []
+        identifiers = []
+        for name in names:
+            path = os.path.join(self._export_directory, name)
+            if not os.path.isdir(path):
+                continue
+            if not _valid_export_id(name):
+                continue
+            identifiers.append(name)
+        return sorted(identifiers)
+
+    def _write_export_journal(self, export_id, record):
+        _write_export_json(self._export_journal_path(export_id), record)
+
+    # ------------------------------------------------------------------
+    # Pinning and consolidation
+    # ------------------------------------------------------------------
+
+    def _pin_export(self, export_id, target_path):
+        """Fix the current revision and destination identity for an export."""
+        with _operation_lock(self._state_dir):
+            identifiers = self._export_ids()
+            if export_id not in identifiers and len(identifiers) >= MAX_EXPORTS:
+                raise ArrayError("at most 8 exports may be registered")
+
+            current = self._read_current()
+            revision = self._revision(current)
+            snapshot = _valid_snapshot_descriptor(
+                current.get("snapshot"), revision, self._state_dir
+            )
+            destination = _capture_identity(target_path)
+
+            directory = self._export_dir(export_id)
+            os.makedirs(directory, exist_ok=True)
+
+            value_bits = self._itemsize * 8
+            if self._signed_integer:
+                minimum = -(1 << (value_bits - 1))
+                maximum = (1 << (value_bits - 1)) - 1
+            else:
+                minimum = 0
+                maximum = (1 << value_bits) - 1
+
+            record = {
+                "id": export_id,
+                "state": "pinned",
+                "revision": revision,
+                "target": target_path,
+                "destination": destination,
+                "bytes": self.rows * self.columns * self._itemsize,
+                "rows": self.rows,
+                "columns": self.columns,
+                "itemsize": self._itemsize,
+                "signed": bool(self._signed_integer),
+                "format": self._value_format,
+                "payload_offset": self._payload_offset,
+                "minimum": minimum,
+                "maximum": maximum,
+                "snapshot_path": snapshot["path"] if snapshot else None,
+                "snapshot_revision": snapshot["revision"] if snapshot else 0,
+            }
+            self._write_export_journal(export_id, record)
+            return record
+
+    def _export_sources(self, record):
+        """List ``(path, is_snapshot)`` correction artifacts of the revision."""
+        paths = []
+        snapshot_relative = record.get("snapshot_path")
+        if isinstance(snapshot_relative, str) and snapshot_relative:
+            path = _state_path(self._state_dir, snapshot_relative)
+            if path is None:
+                raise ArrayError("invalid export journal")
+            paths.append((path, True))
+        snapshot_revision = record.get("snapshot_revision", 0)
+        if type(snapshot_revision) is not int or snapshot_revision < 0:
+            raise ArrayError("invalid export journal")
+        for batch_revision in range(snapshot_revision + 1, record["revision"] + 1):
+            path = os.path.join(
+                self._batch_directory, f"{batch_revision:08d}.bin"
+            )
+            paths.append((path, False))
+        return paths
+
+    def _consolidate_corrections(self, export_id, record):
+        """Merge every correction of the pinned revision into sorted runs."""
+        directory = self._export_dir(export_id)
+        final_path = os.path.join(directory, "corrections.ndr")
+        if os.path.isfile(final_path):
+            return final_path
+
+        itemsize = record["itemsize"]
+        signed = bool(record["signed"])
+        value_format = record["format"]
+        started_struct = struct.Struct(
+            "<IQ" + _export_value_character(itemsize, signed)
+        )
+
+        temporary_paths = []
+        generation = 0
+        for index, (source_path, snapshot) in enumerate(
+            self._export_sources(record)
+        ):
+            batch = []
+            for coordinate, value in _iter_source_records(
+                source_path, snapshot, itemsize, value_format
+            ):
+                batch.append((coordinate, index, value))
+                if len(batch) >= _SORT_INPUT_RECORDS:
+                    path = os.path.join(
+                        directory, f"run-{generation:04d}.tmp"
+                    )
+                    batch.sort()
+                    _write_run(path, batch, started_struct)
+                    temporary_paths.append(path)
+                    generation += 1
+                    batch = []
+            if batch:
+                path = os.path.join(directory, f"run-{generation:04d}.tmp")
+                batch.sort()
+                _write_run(path, batch, started_struct)
+                temporary_paths.append(path)
+                generation += 1
+
+        while len(temporary_paths) > 1:
+            merged = []
+            for start in range(0, len(temporary_paths), _MERGE_FAN_IN):
+                group = temporary_paths[start:start + _MERGE_FAN_IN]
+                if len(group) == 1:
+                    merged.append(group[0])
+                    continue
+                path = os.path.join(directory, f"run-{generation:04d}.tmp")
+                _merge_runs(group, path, started_struct)
+                for member in group:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(member)
+                merged.append(path)
+                generation += 1
+            temporary_paths = merged
+
+        if not temporary_paths:
+            _write_run(final_path + ".tmp", (), started_struct)
+            os.replace(final_path + ".tmp", final_path)
+        elif temporary_paths[0] == final_path:
+            return final_path
+        else:
+            os.replace(temporary_paths[0], final_path)
+        return final_path
+
+    # ------------------------------------------------------------------
+    # Delivery
+    # ------------------------------------------------------------------
+
+    def _block_export(self, export_id, record):
+        blocked = dict(record)
+        blocked["state"] = "blocked"
+        self._write_export_journal(export_id, blocked)
+        raise ExportError(
+            "destination_changed",
+            "the export destination no longer matches the pinned file",
+        )
+
+    def _destination_unchanged(self, record):
+        return _capture_identity(record["target"]) == record["destination"]
+
+    def _resolve_publishing(self, export_id, record, checkpoint):
+        """Resolve a crash between publishing the output and its receipt."""
+        output_path = os.path.join(self._export_dir(export_id), "output.part")
+        if not os.path.exists(output_path):
+            # ``os.replace`` renames the finished file away, so its absence
+            # is durable proof that publication already happened.  The new
+            # receipt is written without rewinding or touching the target,
+            # even if the receiver has since replaced it.
+            completed = dict(record)
+            completed["state"] = "done"
+            completed.pop("digest", None)
+            self._write_export_journal(export_id, completed)
+            return completed["revision"]
+        if self._destination_unchanged(record):
+            # The output was never published: finish and publish it.  The
+            # journal only reaches ``publishing`` after the checkpoint has
+            # already run, so the retry must not invoke it again.
+            resumed = dict(record)
+            resumed["state"] = "pinned"
+            resumed.pop("digest", None)
+            self._write_export_journal(export_id, resumed)
+            return self._deliver_pinned(export_id, resumed, None)
+        self._block_export(export_id, record)
+
+    def _deliver_export(self, export_id, target_path, record, checkpoint):
+        if record is None:
+            record = self._pin_export(export_id, target_path)
+        elif record["target"] != target_path:
+            raise ArrayError(
+                "this export_id is already registered for another target"
+            )
+
+        state = record["state"]
+        if state == "blocked":
+            raise ExportError(
+                "destination_changed",
+                "the export destination no longer matches the pinned file",
+            )
+        if state == "publishing":
+            return self._resolve_publishing(export_id, record, checkpoint)
+        if state == "done":
+            return record["revision"]
+        if not self._destination_unchanged(record):
+            self._block_export(export_id, record)
+        return self._deliver_pinned(export_id, record, checkpoint)
+
+    def _deliver_pinned(self, export_id, record, checkpoint):
+        directory = self._export_dir(export_id)
+        corrections_path = self._consolidate_corrections(export_id, record)
+        output_path = os.path.join(directory, "output.part")
+
+        rows = record["rows"]
+        columns = record["columns"]
+        itemsize = record["itemsize"]
+        signed = bool(record["signed"])
+        revision = record["revision"]
+        total_rows = rows
+        first_rows = min(EXPORT_CHECKPOINT_ROWS, total_rows)
+        header = _npy_header(
+            _export_little_format(itemsize, signed), rows, columns
+        )
+        header_size = len(header)
+
+        written_rows = record.get("written_rows", 0)
+        if type(written_rows) is not int or not 0 <= written_rows <= total_rows:
+            written_rows = 0
+        if written_rows:
+            # The progress receipt is only meaningful if the part file still
+            # holds the durable prefix it describes.
+            try:
+                if os.path.getsize(output_path) < (
+                    header_size + written_rows * columns * itemsize
+                ):
+                    written_rows = 0
+            except OSError:
+                written_rows = 0
+
+        output = open(output_path, "r+b" if os.path.exists(output_path) else "w+b")
+        try:
+            output.seek(0)
+            output.write(header)
+            output.truncate(header_size + total_rows * columns * itemsize)
+            output.seek(header_size + written_rows * columns * itemsize)
+
+            # ``mmap`` lets each chunk slice just its own bytes; the file's
+            # read-only mode keeps the archived baseline untouched.
+            source = open(self._base_path, "rb")
+            mapping = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
+
+            stream = _CorrectionStream(corrections_path, itemsize, signed)
+            try:
+                # Discard notes already reflected in the durable prefix.
+                start_coordinate = written_rows * columns
+                while True:
+                    pending = stream.peek()
+                    if pending is None or pending[0] >= start_coordinate:
+                        break
+                    stream.pop()
+
+                checkpoint_done = False
+                while written_rows < total_rows:
+                    stop = min(written_rows + EXPORT_CHUNK_ROWS, total_rows)
+                    chunk_rows = stop - written_rows
+                    payload = self._export_chunk(
+                        record,
+                        mapping,
+                        written_rows,
+                        chunk_rows,
+                        stream,
+                    )
+                    output.write(payload)
+                    written_rows = stop
+                    if not checkpoint_done and written_rows >= first_rows:
+                        output.flush()
+                        os.fsync(output.fileno())
+                        self._record_progress(export_id, record, written_rows)
+                        checkpoint_done = True
+                        if checkpoint is not None:
+                            checkpoint(revision, first_rows)
+
+                if not checkpoint_done:
+                    # Every row was already durable from an earlier attempt.
+                    # The checkpoint still fires once for this delivery.
+                    output.flush()
+                    os.fsync(output.fileno())
+                    self._record_progress(export_id, record, total_rows)
+                    checkpoint_done = True
+                    if checkpoint is not None:
+                        checkpoint(revision, first_rows)
+
+                output.flush()
+                os.fsync(output.fileno())
+            finally:
+                stream.close()
+                mapping.close()
+                source.close()
+
+            self._record_progress(export_id, record, total_rows)
+
+            if not self._destination_unchanged(record):
+                self._block_export(export_id, record)
+
+            publishing = dict(record)
+            publishing["state"] = "publishing"
+            publishing["written_rows"] = total_rows
+            self._write_export_journal(export_id, publishing)
+
+            output.close()
+            os.replace(output_path, record["target"])
+            _fsync_directory(os.path.dirname(record["target"]))
+        except BaseException:
+            if not output.closed:
+                with contextlib.suppress(OSError):
+                    output.close()
+            raise
+
+        completed = dict(record)
+        completed["state"] = "done"
+        completed["written_rows"] = total_rows
+        completed.pop("digest", None)
+        self._write_export_journal(export_id, completed)
+        return revision
+
+    def _record_progress(self, export_id, record, written_rows):
+        progress = dict(record)
+        progress["written_rows"] = written_rows
+        self._write_export_journal(export_id, progress)
+
+    def _export_chunk(self, record, mapping, row_start, row_count, stream):
+        """Translate one C-order chunk and patch its corrections."""
+        columns = record["columns"]
+        itemsize = record["itemsize"]
+        rows = record["rows"]
+        signed = bool(record["signed"])
+        big_endian = record["format"].startswith(">")
+        payload_offset = record["payload_offset"]
+
+        typecode = _EXPORT_TYPECODES[itemsize]
+        if not signed:
+            typecode = typecode.upper()
+
+        values = array.array(typecode)
+        row_bytes = columns * itemsize
+
+        if not self._fortran:
+            start = payload_offset + row_start * row_bytes
+            values.frombytes(mapping[start:start + row_count * row_bytes])
+            if big_endian:
+                values.byteswap()
+        else:
+            values = array.array(typecode, [0]) * (row_count * columns)
+            column_stride = rows * itemsize
+            for column in range(columns):
+                start = (
+                    payload_offset
+                    + column * column_stride
+                    + row_start * itemsize
+                )
+                block = array.array(typecode)
+                block.frombytes(mapping[start:start + row_count * itemsize])
+                if big_endian:
+                    block.byteswap()
+                values[column::columns] = block
+
+        first_coordinate = row_start * columns
+        end_coordinate = (row_start + row_count) * columns
+        while True:
+            pending = stream.peek()
+            if pending is None or pending[0] >= end_coordinate:
+                break
+            coordinate, value = stream.pop()
+            if coordinate < first_coordinate:
+                continue
+            values[coordinate - first_coordinate] = value
+
+        if sys.byteorder != "little":
+            values.byteswap()
+        return values.tobytes()
 
     def close(self):
         """Release resources owned by the store object (there are none long-lived)."""
