@@ -19,3 +19,19 @@ pair.publish(
 ```
 
 `publish` writes an atomic, independent little-endian C-order NPY using `<i8>` when any selected value is negative and `<u8>` otherwise. `ExportError.code` is `missing`, `approval`, or `range`. The acceptance tests in `test_survey_pair.py` cover mixed C/Fortran truncated grids, identical raw bits decoded as `-1` and `2**64-1`, approval selection, atomic failure preservation, old `Array` readback, and a 1536×1536 publish with seek/read/tracemalloc limits.
+
+## Online Grid corrections and reclamation
+
+`array_view.GridStore(base_path, state_dir)` keeps an immutable archived NPY baseline and a separate, process-safe correction state directory. The baseline is opened read-only and its bytes are never changed.
+
+```python
+store = GridStore("archive/grid.npy", "state/grid")
+revision = store.commit([(row, column, value), ...])  # 1..64 distinct points
+view = store.open_view()                              # pinned to current revision
+view.revision
+view.read(top, left, height, width)                  # same window rules as Array
+view.close()
+store.reclaim()                                      # remove unused history
+```
+
+Failed validation or an exception from a one-shot input iterator leaves the current revision and numbering unchanged. Each successful batch is published atomically with a durable revision pointer; earlier views keep their pinned revision while later views see the new revision. `reclaim()` compacts the current correction state and retains artifacts required by still-open view registries. The compact binary format uses fixed-width coordinates and the baseline integer representation, so the 2048×2048 int64 acceptance workload remains well below the 3 MiB live-state limit.
