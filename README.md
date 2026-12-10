@@ -68,3 +68,26 @@ If delivery is interrupted, calling again with the same identifier and target re
 The completed NPY replaces `target` in one atomic rename. If the receiver replaced the path (including with a byte-identical file, or by creating a file where there was none) after the identity was pinned, the publish raises `ExportError` with `code == "destination_changed"`, preserves the receiver's file, and reports the same error on every later call for that identifier. Replaying an already-successful identifier only returns its revision — even if the target has since been replaced — and never rewrites the file or invokes the callback. A crash between publication and the durable receipt is recognised by the absence of the staged part file and reported as success on retry.
 
 The acceptance tests in `test_export_npy.py` interrupt a 2048×2048 big-endian Fortran export of 80,000 corrections at the 256-row checkpoint, kill the process, commit corrections before and after the checkpoint, reclaim, and resume. The resumed delivery reproduces the first pinned full grid while later views read the newer corrections, with each entry's incremental Python heap peak under 2 MiB (`tracemalloc`) and the resumed write volume under 30 MiB (`/proc` `wchar`). They also cover the identity-change refusal under a byte-identical replacement, identifier validation, registration and concurrency limits, and a successful identifier's retry over a newly replaced destination.
+
+## Reference review and online switching
+
+A new reference NPY can be adopted online without discarding the still-valid human corrections. The constructor always takes the original reference path; once a switch has been published, reopening the same state directory follows the reference recorded in `current.json`, so uncorrected cells read the new values while earlier views and in-flight exports stay pinned to their own revision and reference.
+
+```python
+review = store.review_reference("/archives/grid-v2.npy")
+review["conflicts"]          # {(row, column): (old, candidate, corrected), ...}
+revision = store.switch_reference(
+    "/archives/grid-v2.npy",
+    review,
+    {point: "keep" if keep else "release" for point in review["conflicts"]},
+    checkpoint=lambda: wait_for_a_reviewer(),
+)
+```
+
+A candidate must use a different stable NPY path and match the active reference's shape, integer width and signedness; byte order and C/Fortran layout may differ, and the file's bytes are never modified. `review_reference` returns a plain cross-process credential. Its `conflicts` map contains exactly the points with an explicit correction where the old reference value and the correction both differ from the candidate value; a point written explicitly even though it equals the old reference still counts. A review that would surface more than 4096 conflicts raises `ArrayError`.
+
+`choices` must cover exactly the credential's conflict points with `"keep"` or `"release"`. `release` removes that point's explicit correction so it follows the reference from then on (and on the next switch tracks it again); every other correction is preserved. The credential is checked against the state published at switch time: a different candidate path or active reference, a changed conflict set or value triple, or a changed write identity at any conflict point raises `ReferenceError` with `code == "stale"`, consumes no revision and changes nothing. Re-writing a conflict point to another value and back counts as a change; compaction or reopening does not. Writes that do not form a new conflict do not block a switch and are preserved. Invalid files, arguments or choices raise `ArrayError`.
+
+A successful switch consumes exactly one revision and returns its number. With `checkpoint` supplied, the callback runs once, after the new revision is fully prepared but before it is visible; meanwhile other processes may still commit corrections, open views and call `reclaim()`. A callback exception propagates unchanged and leaves the old reference live, as does killing the switch process while paused. After the switch, new views read the new reference, older views and already-started `export_npy` calls keep their pinned revision and its reference, and every reference NPY keeps its original bytes.
+
+Corrections are compacted into a coordinate-sorted `GSS2` snapshot whose little-endian records also carry the origin revision of each latest write, built entirely with bounded-memory sorted runs and a 64-way external merge. On the 2048×2048 grid with 80,000 corrections, the incremental Python heap peak from the start of `review_reference` through the return of `switch_reference` stays under 3 MiB (`tracemalloc`); after a switch and `reclaim()`, a fresh process that constructs a `GridStore` and reads one 8×8 window containing corrected and uncorrected cells adds under 256 KiB to `/proc` `rchar`. The acceptance tests in `test_reference_switch.py` cover stale credentials after change-away-and-back plus reclaim, a killed paused switch, credential reuse after reopening, non-conflicting writes during every pause, pinned views and in-flight exports reading their own reference, released corrections tracking a later reference, both resource budgets, and validation failures.

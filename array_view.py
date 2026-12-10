@@ -35,6 +35,13 @@ CURRENT_FILENAME = "current.json"
 META_FILENAME = "grid-store.json"
 OPERATION_LOCK_FILENAME = "op.lock"
 
+# Reference switching keeps its external-merge scratch work in its own
+# directory so reclaim never disturbs a switch paused at its checkpoint.
+SWITCH_DIRECTORY = "switchwork"
+REFERENCES_FILENAME = "references.json"
+MAX_REVIEW_CONFLICTS = 4096
+_SORT_RUN_RECORDS = 1024
+
 EXPORT_DIRECTORY = "exports"
 MAX_EXPORTS = 8
 # Rows are generated in small C-order chunks; corrections are pre-grouped so
@@ -54,12 +61,36 @@ _SORT_INPUT_RECORDS = 1024
 _MERGE_FAN_IN = 64
 _EXPORT_TYPECODES = {1: "b", 2: "h", 4: "i", 8: "q"}
 _SNAPSHOT_MAGIC = b"GSS1"
+# Version 2 snapshots are coordinate-sorted and every record also carries the
+# origin revision of the latest explicit write at that coordinate.  They
+# support external merge compaction and binary-search window lookups.
+_SNAPSHOT_V2_MAGIC = b"GSS2"
 _SNAPSHOT_HEADER = struct.Struct("<4sBBQQ")
 _COORDINATE_STRUCT = struct.Struct("<I")
+# V2 record: coordinate, origin revision, value.
+_SNAPSHOT_V2_RECORD_EXTRA = 4
+_ORIGIN_STRUCT = struct.Struct("<I")
+# Layout of the packed ``<4sBBQQ`` snapshot header.
+_SNAPSHOT_REVISION_OFFSET = 6
+_SNAPSHOT_COUNT_OFFSET = 14
 
 
 class ArrayError(ValueError):
     pass
+
+
+class ReferenceError(ValueError):
+    """A reference review credential no longer matches the live state.
+
+    ``code == "stale"`` means the candidate path or active reference changed,
+    or the conflict set, one of its value triples or a conflict point's write
+    identity changed since :meth:`GridStore.review_reference` returned.  A
+    stale refusal never consumes a revision and changes nothing on disk.
+    """
+
+    def __init__(self, code="stale", message=None):
+        self.code = code
+        super().__init__(message if message is not None else code)
 
 
 class ExportError(ValueError):
@@ -668,20 +699,34 @@ def _apply_snapshot(path, value_format, itemsize, overrides, expected_revision=N
         raise ArrayError("invalid correction snapshot")
 
     magic, version, header_itemsize, revision, count = _SNAPSHOT_HEADER.unpack_from(data)
-    record_size = 4 + itemsize
+    if magic not in (_SNAPSHOT_MAGIC, _SNAPSHOT_V2_MAGIC) or version != 1:
+        raise ArrayError("invalid correction snapshot")
+    record_size = 4 + itemsize + (
+        _SNAPSHOT_V2_RECORD_EXTRA if magic == _SNAPSHOT_V2_MAGIC else 0
+    )
     if (
-        magic != _SNAPSHOT_MAGIC
-        or version != 1
-        or header_itemsize != itemsize
+        header_itemsize != itemsize
         or (expected_revision is not None and revision != expected_revision)
         or len(data) != _SNAPSHOT_HEADER.size + count * record_size
     ):
         raise ArrayError("invalid correction snapshot")
 
     offset = _SNAPSHOT_HEADER.size
+    record_value_format = (
+        _little_value_format(value_format)
+        if magic == _SNAPSHOT_V2_MAGIC
+        else value_format
+    )
+    value_field_offset = (
+        4 + _SNAPSHOT_V2_RECORD_EXTRA
+        if magic == _SNAPSHOT_V2_MAGIC
+        else 4
+    )
     for _ in range(count):
         coordinate = _COORDINATE_STRUCT.unpack_from(data, offset)[0]
-        value = struct.unpack_from(value_format, data, offset + 4)[0]
+        value = struct.unpack_from(
+            record_value_format, data, offset + value_field_offset
+        )[0]
         overrides[coordinate] = value
         offset += record_size
 
@@ -711,6 +756,326 @@ def _load_corrections(
         )
         _apply_batch(batch_path, value_format, itemsize, overrides)
     return overrides
+
+
+# ---------------------------------------------------------------------------
+# Streaming correction compaction
+#
+# Reference switches and reclaim never hold a revision's whole override set
+# in memory.  Every artifact is read in bounded chunks, spilled into sorted
+# fixed-width runs, and merged with a 64-way heap so the latest explicit
+# write (highest origin revision) wins.  The merged output is a coordinate
+# sorted GSS2 snapshot whose records also carry the write identity.
+# ---------------------------------------------------------------------------
+
+def _compact_record_size(itemsize):
+    return 4 + _SNAPSHOT_V2_RECORD_EXTRA + itemsize
+
+
+def _little_value_format(value_format):
+    """The fixed little-endian format used inside GSS2 and compact runs.
+
+    Coordinates and origin revisions are always little-endian; values follow
+    suit so compact artifacts never depend on the active reference's byte
+    order (which may change when the reference is switched).
+    """
+    return "<" + value_format[1:]
+
+
+def _pack_compact_record(itemsize, value_format, coordinate, origin, value):
+    return (
+        _COORDINATE_STRUCT.pack(coordinate)
+        + _ORIGIN_STRUCT.pack(origin)
+        + struct.pack(_little_value_format(value_format), value)
+    )
+
+
+def _unpack_compact_record(data, offset, itemsize, value_format):
+    coordinate = _COORDINATE_STRUCT.unpack_from(data, offset)[0]
+    origin = _ORIGIN_STRUCT.unpack_from(
+        data, offset + 4
+    )[0]
+    value = struct.unpack_from(
+        _little_value_format(value_format),
+        data,
+        offset + 4 + _SNAPSHOT_V2_RECORD_EXTRA,
+    )[0]
+    return coordinate, origin, value
+
+
+def _iter_snapshot_origin(path, itemsize, value_format):
+    """Yield ``(coordinate, origin, value)`` notes from a GSS1/GSS2 file."""
+    record_size = 4 + itemsize
+    with open(path, "rb") as stream:
+        header = exact(stream, _SNAPSHOT_HEADER.size)
+        magic, version, header_itemsize, revision, count = _SNAPSHOT_HEADER.unpack(header)
+        if magic not in (_SNAPSHOT_MAGIC, _SNAPSHOT_V2_MAGIC) or version != 1:
+            raise ArrayError("invalid correction snapshot")
+        if header_itemsize != itemsize:
+            raise ArrayError("invalid correction snapshot")
+        if magic == _SNAPSHOT_V2_MAGIC:
+            record_size += _SNAPSHOT_V2_RECORD_EXTRA
+            # GSS2 fixes values to little-endian independently of the
+            # reference's own byte order.
+            record_value_format = _little_value_format(value_format)
+        else:
+            record_value_format = value_format
+        chunk_size = record_size * 1024
+        buffered = b""
+        seen = 0
+        while seen < count:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                raise ArrayError("truncated correction snapshot")
+            buffered += chunk
+            usable = len(buffered) - len(buffered) % record_size
+            for offset in range(0, usable, record_size):
+                coordinate = _COORDINATE_STRUCT.unpack_from(buffered, offset)[0]
+                if magic == _SNAPSHOT_V2_MAGIC:
+                    origin = _ORIGIN_STRUCT.unpack_from(buffered, offset + 4)[0]
+                    value = struct.unpack_from(
+                        record_value_format,
+                        buffered,
+                        offset + 4 + _SNAPSHOT_V2_RECORD_EXTRA,
+                    )[0]
+                else:
+                    # Legacy GSS1 snapshots predate write identities: the
+                    # snapshot's own revision is the only known origin.
+                    origin = revision
+                    value = struct.unpack_from(
+                        record_value_format, buffered, offset + 4
+                    )[0]
+                yield coordinate, origin, value
+                seen += 1
+            buffered = buffered[usable:]
+
+
+def _iter_batch_origin(path, itemsize, value_format, revision):
+    """Yield ``(coordinate, revision, value)`` notes from one batch file."""
+    record_size = 4 + itemsize
+    with open(path, "rb") as stream:
+        header = exact(stream, _BATCH_HEADER.size)
+        magic, version, count, header_itemsize, record_bytes = _BATCH_HEADER.unpack(header)
+        if (
+            magic != _BATCH_MAGIC
+            or version != 1
+            or not 1 <= count <= MAX_COMMIT_CHANGES
+            or header_itemsize != itemsize
+            or record_bytes != count * record_size
+        ):
+            raise ArrayError("invalid committed correction batch")
+        chunk_size = record_size * 1024
+        buffered = b""
+        seen = 0
+        while seen < count:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                raise ArrayError("truncated correction batch")
+            buffered += chunk
+            usable = len(buffered) - len(buffered) % record_size
+            for offset in range(0, usable, record_size):
+                coordinate = _COORDINATE_STRUCT.unpack_from(buffered, offset)[0]
+                value = struct.unpack_from(value_format, buffered, offset + 4)[0]
+                yield coordinate, revision, value
+                seen += 1
+            buffered = buffered[usable:]
+
+
+def _spill_compact_run(records, path, itemsize, value_format):
+    """Sort one bounded batch of notes and spill it to a run file."""
+    records.sort(key=lambda note: (note[0], note[1]))
+    payload = bytearray()
+    with open(path, "wb") as stream:
+        for coordinate, origin, value in records:
+            payload.extend(
+                _pack_compact_record(
+                    itemsize, value_format, coordinate, origin, value
+                )
+            )
+            if len(payload) >= 65536:
+                stream.write(payload)
+                payload.clear()
+        if payload:
+            stream.write(payload)
+
+
+class _CompactRunReader:
+    """Buffered reader over one sorted compact run."""
+
+    __slots__ = ("_stream", "_record_size", "_itemsize", "_value_format",
+                 "_buffer", "_offset", "_pending")
+
+    def __init__(self, path, itemsize, value_format):
+        self._stream = open(path, "rb")
+        self._record_size = _compact_record_size(itemsize)
+        self._itemsize = itemsize
+        self._value_format = value_format
+        self._buffer = b""
+        self._offset = 0
+        self._pending = None
+
+    def _advance(self):
+        while True:
+            if self._offset < len(self._buffer):
+                record = _unpack_compact_record(
+                    self._buffer,
+                    self._offset,
+                    self._itemsize,
+                    self._value_format,
+                )
+                self._offset += self._record_size
+                return record
+            self._buffer = self._stream.read(self._record_size * 256)
+            self._offset = 0
+            if not self._buffer:
+                return None
+
+    def peek(self):
+        if self._pending is None:
+            self._pending = self._advance()
+        return self._pending
+
+    def pop(self):
+        record = self.peek()
+        self._pending = None
+        return record
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self._stream.close()
+
+
+_MERGE_FAN_IN = 64
+
+
+def _iter_merged_group(run_paths, itemsize, value_format):
+    """Stream the latest-write-per-point merge of one bounded run group.
+
+    At most ``len(run_paths)`` (≤ fan-in) readers are open, and the heap only
+    holds one head record per reader.
+    """
+    readers = [
+        _CompactRunReader(path, itemsize, value_format) for path in run_paths
+    ]
+    heap = []
+    try:
+        for index, reader in enumerate(readers):
+            record = reader.peek()
+            if record is not None:
+                coordinate, origin, value = record
+                heapq.heappush(heap, (coordinate, -origin, -index, value))
+
+        previous = None
+        while heap:
+            coordinate, negative_origin, negative_index, value = heapq.heappop(heap)
+            index = -negative_index
+            reader = readers[index]
+            reader.pop()
+            record = reader.peek()
+            if record is not None:
+                next_coordinate, next_origin, next_value = record
+                heapq.heappush(
+                    heap,
+                    (next_coordinate, -next_origin, -index, next_value),
+                )
+            if coordinate == previous:
+                continue
+            previous = coordinate
+            yield coordinate, -negative_origin, value
+    finally:
+        for reader in readers:
+            reader.close()
+
+
+def _spill_merged_group(run_paths, destination, itemsize, value_format):
+    """Stream one group's merge into a sorted compact run file."""
+    payload = bytearray()
+    with open(destination, "wb") as stream:
+        for coordinate, origin, value in _iter_merged_group(
+            run_paths, itemsize, value_format
+        ):
+            payload.extend(
+                _pack_compact_record(
+                    itemsize, value_format, coordinate, origin, value
+                )
+            )
+            if len(payload) >= 65536:
+                stream.write(payload)
+                payload.clear()
+        if payload:
+            stream.write(payload)
+
+
+def _iter_merged_notes(run_paths, itemsize, value_format, scratch_directory,
+                       tag):
+    """Yield the latest write per point via a bounded-fan-in tiered merge.
+
+    Each merge tier opens at most :data:`_MERGE_FAN_IN` readers and streams
+    its output to a scratch file, so peak resident memory stays small however
+    many input runs exist.
+    """
+    tier = list(run_paths)
+    generation = 0
+    temporary_files = []
+    try:
+        while len(tier) > _MERGE_FAN_IN:
+            next_tier = []
+            for start in range(0, len(tier), _MERGE_FAN_IN):
+                group = tier[start:start + _MERGE_FAN_IN]
+                path = os.path.join(
+                    scratch_directory, f"tier-{tag}-{generation:06d}.tmp"
+                )
+                _spill_merged_group(group, path, itemsize, value_format)
+                temporary_files.append(path)
+                next_tier.append(path)
+                generation += 1
+            tier = next_tier
+        for note in _iter_merged_group(tier, itemsize, value_format):
+            yield note
+    finally:
+        for path in temporary_files:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+
+
+def _merge_compact_runs(run_paths, destination, itemsize, value_format,
+                        release=None, scratch_directory=None, tag="merge"):
+    """Merge sorted runs, latest write wins, skipping released coordinates.
+
+    Writes a GSS2 snapshot (with a placeholder header patched at the end) and
+    returns the number of records it contains.
+    """
+    if scratch_directory is None:
+        scratch_directory = os.path.dirname(destination)
+    count = 0
+    with open(destination, "wb") as stream:
+        stream.write(
+            _SNAPSHOT_HEADER.pack(_SNAPSHOT_V2_MAGIC, 1, itemsize, 0, 0)
+        )
+        payload = bytearray()
+        for coordinate, origin, value in _iter_merged_notes(
+            run_paths, itemsize, value_format, scratch_directory, tag
+        ):
+            if release is not None and coordinate in release:
+                continue
+            payload.extend(
+                _pack_compact_record(
+                    itemsize, value_format, coordinate, origin, value
+                )
+            )
+            count += 1
+            if len(payload) >= 65536:
+                stream.write(payload)
+                payload.clear()
+        if payload:
+            stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.seek(0)
+        stream.write(
+            _SNAPSHOT_HEADER.pack(_SNAPSHOT_V2_MAGIC, 1, itemsize, 0, count)
+        )
+    return count
 
 
 def _valid_export_id(export_id):
@@ -898,16 +1263,21 @@ def _iter_source_records(path, snapshot, itemsize, value_format):
     except OSError as exc:
         raise ArrayError(f"missing correction artifact: {path}") from exc
     try:
+        is_v2_snapshot = False
         if snapshot:
             header = exact(stream, _SNAPSHOT_HEADER.size)
             magic, version, header_itemsize, revision, count = _SNAPSHOT_HEADER.unpack(header)
             if (
-                magic != _SNAPSHOT_MAGIC
+                magic not in (_SNAPSHOT_MAGIC, _SNAPSHOT_V2_MAGIC)
                 or version != 1
                 or header_itemsize != itemsize
             ):
                 raise ArrayError(f"invalid correction snapshot: {path}")
-            record_size = 4 + itemsize
+            is_v2_snapshot = magic == _SNAPSHOT_V2_MAGIC
+            record_size = (
+                4 + itemsize
+                + (_SNAPSHOT_V2_RECORD_EXTRA if is_v2_snapshot else 0)
+            )
         else:
             header = exact(stream, _BATCH_HEADER.size)
             magic, version, count, header_itemsize, record_bytes = _BATCH_HEADER.unpack(header)
@@ -920,12 +1290,26 @@ def _iter_source_records(path, snapshot, itemsize, value_format):
                 raise ArrayError(f"invalid correction batch: {path}")
             record_size = 4 + itemsize
 
+        # GSS2 values are always little-endian; batches and GSS1 snapshots
+        # keep the baseline's own byte order.
+        record_value_format = (
+            _little_value_format(value_format)
+            if is_v2_snapshot
+            else value_format
+        )
         for _ in range(count):
             record = stream.read(record_size)
             if len(record) != record_size:
                 raise ArrayError(f"truncated correction artifact: {path}")
             coordinate = _COORDINATE_STRUCT.unpack_from(record)[0]
-            value = struct.unpack_from(value_format, record, 4)[0]
+            value_offset = (
+                4 + _SNAPSHOT_V2_RECORD_EXTRA
+                if is_v2_snapshot
+                else 4
+            )
+            value = struct.unpack_from(
+                record_value_format, record, value_offset
+            )[0]
             yield coordinate, value
     finally:
         stream.close()
@@ -1041,7 +1425,7 @@ def _merge_runs(paths, destination, record_struct):
 
 
 class GridView:
-    """A fixed-revision read view over the immutable NPY baseline."""
+    """A fixed-revision read view over the reference NPY active at open time."""
 
     def __init__(
         self,
@@ -1055,6 +1439,7 @@ class GridView:
         revision,
         snapshot_path,
         snapshot_revision,
+        snapshot_version,
         registry_path,
         registry_fd,
     ):
@@ -1067,11 +1452,16 @@ class GridView:
         self._itemsize = itemsize
         self._snapshot_path = snapshot_path
         self._snapshot_revision = snapshot_revision
+        # GSS2 snapshots are coordinate sorted, so a window resolves its
+        # overrides with a binary search and a bounded byte range instead of
+        # loading the whole correction state.
+        self._snapshot_v2 = snapshot_version == 2
         self._registry_path = registry_path
         self._registry_fd = registry_fd
         self._base_file = None
         self._array = None
         self._overrides = None
+        self._batch_cache = {}
         self._load_lock = threading.Lock()
         self._read_lock = threading.RLock()
         self._closed = False
@@ -1096,6 +1486,118 @@ class GridView:
                     )
         return self._overrides
 
+    def _snapshot_window_overrides(
+        self,
+        first_coordinate,
+        end_coordinate,
+        left,
+        width,
+    ):
+        """Read just the snapshot records inside one window's cell span.
+
+        The binary search narrows to the row band's coordinate range; the
+        column test then keeps only records belonging to the window itself.
+        """
+        record_size = _compact_record_size(self._itemsize)
+        result = {}
+        if self._snapshot_path is None:
+            return result
+        right = left + width
+        with open(self._snapshot_path, "rb") as stream:
+            header = exact(stream, _SNAPSHOT_HEADER.size)
+            magic, _version, _itemsize, _revision, count = _SNAPSHOT_HEADER.unpack(header)
+            if magic != _SNAPSHOT_V2_MAGIC:
+                # The legacy fallback materializes the full state once.
+                return self._ensure_overrides()
+            data_start = _SNAPSHOT_HEADER.size
+            lower, upper = 0, count
+
+            def coordinate_at(index):
+                stream.seek(data_start + index * record_size)
+                return _COORDINATE_STRUCT.unpack(
+                    exact(stream, 4)
+                )[0]
+
+            # Narrow the lower bound to the first record at or after the span.
+            while lower < upper:
+                middle = (lower + upper) // 2
+                if coordinate_at(middle) < first_coordinate:
+                    lower = middle + 1
+                else:
+                    upper = middle
+            index = lower
+            while index < count:
+                stream.seek(data_start + index * record_size)
+                record = exact(stream, record_size)
+                coordinate = _COORDINATE_STRUCT.unpack_from(record)[0]
+                if coordinate >= end_coordinate:
+                    break
+                if left <= coordinate % self.columns < right:
+                    value = struct.unpack_from(
+                        _little_value_format(self._value_format),
+                        record,
+                        4 + _SNAPSHOT_V2_RECORD_EXTRA,
+                    )[0]
+                    result[coordinate] = value
+                index += 1
+        return result
+
+    def _batch_window_overrides(
+        self,
+        first_coordinate,
+        end_coordinate,
+        left,
+        width,
+    ):
+        """Resolve the trailing batches for a window, at most 64 notes each."""
+        result = {}
+        right = left + width
+        with self._load_lock:
+            for batch_revision in range(
+                self._snapshot_revision + 1, self.revision + 1
+            ):
+                overrides = self._batch_cache.get(batch_revision)
+                if overrides is None:
+                    overrides = {}
+                    batch_path = os.path.join(
+                        self._state_dir,
+                        BATCH_DIRECTORY,
+                        f"{batch_revision:08d}.bin",
+                    )
+                    _apply_batch(
+                        batch_path,
+                        self._value_format,
+                        self._itemsize,
+                        overrides,
+                    )
+                    self._batch_cache[batch_revision] = overrides
+                for coordinate, value in overrides.items():
+                    if (
+                        first_coordinate <= coordinate < end_coordinate
+                        and left <= coordinate % self.columns < right
+                    ):
+                        result[coordinate] = value
+        return result
+
+    def _window_overrides(self, first_coordinate, end_coordinate, left, width):
+        if self._snapshot_v2:
+            overrides = self._snapshot_window_overrides(
+                first_coordinate, end_coordinate, left, width
+            )
+            overrides.update(
+                self._batch_window_overrides(
+                    first_coordinate, end_coordinate, left, width
+                )
+            )
+            return overrides
+        right = left + width
+        return {
+            coordinate: value
+            for coordinate, value in self._ensure_overrides().items()
+            if first_coordinate <= coordinate < end_coordinate
+            and left <= coordinate % self.columns < right
+        }
+
     def read(self, top, left, height, width):
         """Read a window using the same rules as :class:`Array.read`."""
         if self._closed:
@@ -1106,7 +1608,11 @@ class GridView:
             if height == 0 or width == 0:
                 return baseline
 
-            overrides = self._ensure_overrides()
+            first_coordinate = top * self.columns + left
+            end_coordinate = (top + height - 1) * self.columns + left + width
+            overrides = self._window_overrides(
+                first_coordinate, end_coordinate, left, width
+            )
             if not overrides:
                 return baseline
 
@@ -1150,20 +1656,29 @@ class GridStore:
     """
 
     def __init__(self, base_path, state_dir):
-        self._base_path = os.path.abspath(os.fspath(base_path))
+        # The constructor argument always names the original reference; once
+        # a switch has been published the active reference lives elsewhere and
+        # is resolved from the state directory.
+        self._original_base_path = os.path.abspath(os.fspath(base_path))
+        self._base_path = self._original_base_path
         self._state_dir = os.path.abspath(os.fspath(state_dir))
         self._current_path = os.path.join(self._state_dir, CURRENT_FILENAME)
         self._meta_path = os.path.join(self._state_dir, META_FILENAME)
+        self._references_path = os.path.join(
+            self._state_dir, REFERENCES_FILENAME
+        )
         self._batch_directory = os.path.join(self._state_dir, BATCH_DIRECTORY)
         self._snapshot_directory = os.path.join(self._state_dir, SNAPSHOT_DIRECTORY)
         self._view_directory = os.path.join(self._state_dir, VIEW_DIRECTORY)
         self._export_directory = os.path.join(self._state_dir, EXPORT_DIRECTORY)
+        self._switch_directory = os.path.join(self._state_dir, SWITCH_DIRECTORY)
 
         os.makedirs(self._state_dir, exist_ok=True)
         os.makedirs(self._batch_directory, exist_ok=True)
         os.makedirs(self._snapshot_directory, exist_ok=True)
         os.makedirs(self._view_directory, exist_ok=True)
         os.makedirs(self._export_directory, exist_ok=True)
+        os.makedirs(self._switch_directory, exist_ok=True)
 
         with open(self._base_path, "rb") as base_stream:
             base_array = Array(base_stream)
@@ -1185,6 +1700,82 @@ class GridStore:
             self._maximum_value = (1 << value_bits) - 1
 
         self._initialize_metadata()
+        self._reference_history = self._load_reference_history()
+        self._active_reference = self._resolve_active_reference()
+        self._base_path = self._active_reference["path"]
+        self._fortran = self._active_reference["fortran_order"]
+        self._payload_offset = self._active_reference["payload_offset"]
+
+    @staticmethod
+    def _reference_descriptor(path, array=None):
+        """Capture the durable identity and layout of a reference NPY."""
+        try:
+            info = os.stat(path)
+        except OSError as exc:
+            raise ArrayError("reference NPY cannot be inspected") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise ArrayError("reference must be a regular NPY file")
+        if array is None:
+            with open(path, "rb") as stream:
+                array = Array(stream)
+        return {
+            "path": os.path.abspath(path),
+            "dev": info.st_dev,
+            "ino": info.st_ino,
+            "size": info.st_size,
+            "mtime_ns": info.st_mtime_ns,
+            "dtype": array.dtype,
+            "fortran_order": array.fortran,
+            "itemsize": array.size,
+            "format": array.fmt,
+            "payload_offset": array.offset,
+            "shape": [array.rows, array.columns],
+        }
+
+    @staticmethod
+    def _reference_identity(descriptor):
+        """The portion of a descriptor that must stay byte-stable."""
+        return {
+            key: descriptor[key]
+            for key in ("dev", "ino", "size", "mtime_ns")
+        }
+
+    def _load_reference_history(self):
+        history = _read_json_file(self._references_path, [])
+        if not isinstance(history, list):
+            raise ArrayError("invalid reference history")
+        for entry in history:
+            if (
+                not isinstance(entry, dict)
+                or type(entry.get("since_revision")) is not int
+                or not isinstance(entry.get("reference"), dict)
+            ):
+                raise ArrayError("invalid reference history")
+        return history
+
+    def _resolve_active_reference(self):
+        current = self._read_current()
+        descriptor = current.get("reference")
+        if not isinstance(descriptor, dict) or "path" not in descriptor:
+            descriptor = self._reference_descriptor(self._original_base_path)
+        path = descriptor["path"]
+        try:
+            with open(path, "rb") as stream:
+                active_array = Array(stream)
+                actual = self._reference_descriptor(path, active_array)
+        except FileNotFoundError as exc:
+            raise ArrayError("active reference NPY is missing") from exc
+        except OSError as exc:
+            raise ArrayError("active reference NPY cannot be opened") from exc
+        if (
+            actual["shape"] != [self.rows, self.columns]
+            or actual["itemsize"] != self._itemsize
+            or actual["dtype"][1] != self._dtype[1]
+        ):
+            raise ArrayError("active reference no longer matches the grid profile")
+        if self._reference_identity(actual) != self._reference_identity(descriptor):
+            raise ArrayError("active reference NPY changed since it was registered")
+        return actual
 
     def _initialize_metadata(self):
         try:
@@ -1339,6 +1930,7 @@ class GridStore:
                 "revision": revision,
                 "snapshot": snapshot,
                 "latest_batch": batch_relative,
+                "reference": current.get("reference"),
             }
             _write_json_atomic(self._current_path, new_current)
             return revision
@@ -1352,6 +1944,7 @@ class GridStore:
             snapshot_relative = None
             snapshot_path = None
             snapshot_revision = 0
+            snapshot_version = 1
             snapshot = _valid_snapshot_descriptor(
                 current.get("snapshot"), revision, self._state_dir
             )
@@ -1359,6 +1952,7 @@ class GridStore:
                 snapshot_relative = snapshot["path"]
                 snapshot_revision = snapshot["revision"]
                 snapshot_path = os.path.join(self._state_dir, snapshot_relative)
+                snapshot_version = self._snapshot_file_version(snapshot_path)
 
             view_id = os.urandom(16).hex()
             registry_name = f"{view_id}.view"
@@ -1370,6 +1964,7 @@ class GridStore:
                 "pid_start": _process_start_time(os.getpid()),
                 "snapshot_path": snapshot_relative,
                 "snapshot_revision": snapshot_revision,
+                "reference_path": self._base_path,
             }
             registry_fd = os.open(
                 registry_path,
@@ -1400,44 +1995,23 @@ class GridStore:
                 revision=revision,
                 snapshot_path=snapshot_path,
                 snapshot_revision=snapshot_revision,
+                snapshot_version=snapshot_version,
                 registry_path=registry_path,
                 registry_fd=registry_fd,
             )
 
-    def _write_snapshot(self, path, revision, overrides):
-        directory = os.path.dirname(path)
-        record_size = 4 + self._itemsize
-        payload = bytearray(len(overrides) * record_size)
-        for index, (coordinate, value) in enumerate(overrides.items()):
-            offset = index * record_size
-            _COORDINATE_STRUCT.pack_into(payload, offset, coordinate)
-            struct.pack_into(self._value_format, payload, offset + 4, value)
-
-        fd, temporary = tempfile.mkstemp(
-            prefix=f".snap-{revision:08d}.",
-            suffix=".tmp",
-            dir=directory,
-        )
+    @staticmethod
+    def _snapshot_file_version(path):
         try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(
-                    _SNAPSHOT_HEADER.pack(
-                        _SNAPSHOT_MAGIC,
-                        1,
-                        self._itemsize,
-                        revision,
-                        len(overrides),
-                    )
-                )
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary)
-            raise
-        _fsync_directory(directory)
+            with open(path, "rb") as stream:
+                magic = exact(stream, 4)
+        except OSError as exc:
+            raise ArrayError("invalid correction snapshot") from exc
+        if magic == _SNAPSHOT_V2_MAGIC:
+            return 2
+        if magic == _SNAPSHOT_MAGIC:
+            return 1
+        raise ArrayError("invalid correction snapshot")
 
     def _export_protected_paths(self, protected):
         """Protect the correction artifacts every registered export needs."""
@@ -1498,14 +2072,18 @@ class GridStore:
                 pass
 
     def _remove_temporary_files(self):
+        export_root = os.path.abspath(self._export_directory)
+        switch_root = os.path.abspath(self._switch_directory)
         for root, directory_names, file_names in os.walk(self._state_dir):
             # Export scratch files belong to a delivery which may be paused at
-            # a checkpoint and resumed after this maintenance pass; reclaim
-            # never removes them.
-            if os.path.abspath(root) == os.path.abspath(self._export_directory) or (
-                os.path.abspath(root).startswith(
-                    os.path.abspath(self._export_directory) + os.sep
-                )
+            # a checkpoint and resumed after this maintenance pass; reference
+            # switch runs belong to a paused switch.  Reclaim never removes
+            # either.
+            absolute_root = os.path.abspath(root)
+            if absolute_root == export_root or absolute_root.startswith(
+                export_root + os.sep
+            ) or absolute_root == switch_root or absolute_root.startswith(
+                switch_root + os.sep
             ):
                 continue
             for name in file_names:
@@ -1535,22 +2113,17 @@ class GridStore:
                         )
                         snapshot_revision = snapshot["revision"]
 
-                    overrides = _load_corrections(
-                        self._state_dir,
-                        self._value_format,
-                        self._itemsize,
-                        current_revision,
-                        snapshot_path,
-                        snapshot_revision,
-                    )
                     snapshot_relative = (
                         f"{SNAPSHOT_DIRECTORY}/snap-{current_revision:08d}.bin"
                     )
-                    snapshot_path = os.path.join(
+                    new_snapshot_path = os.path.join(
                         self._state_dir, snapshot_relative
                     )
-                    self._write_snapshot(
-                        snapshot_path, current_revision, overrides
+                    self._build_current_snapshot(
+                        current_revision,
+                        snapshot_path,
+                        snapshot_revision,
+                        new_snapshot_path,
                     )
                     snapshot = {
                         "path": snapshot_relative,
@@ -1562,6 +2135,7 @@ class GridStore:
                         "snapshot": snapshot,
                         "latest_batch": current.get("latest_batch")
                         or f"{BATCH_DIRECTORY}/{current_revision:08d}.bin",
+                        "reference": current.get("reference"),
                     }
                     _write_json_atomic(self._current_path, current)
 
@@ -1765,6 +2339,11 @@ class GridStore:
                 "signed": bool(self._signed_integer),
                 "format": self._value_format,
                 "payload_offset": self._payload_offset,
+                "fortran_order": self._fortran,
+                "reference_path": self._base_path,
+                "reference_format": self._active_reference["format"],
+                "reference_payload_offset": self._active_reference["payload_offset"],
+                "reference_fortran_order": self._active_reference["fortran_order"],
                 "minimum": minimum,
                 "maximum": maximum,
                 "snapshot_path": snapshot["path"] if snapshot else None,
@@ -1958,8 +2537,10 @@ class GridStore:
             output.seek(header_size + written_rows * columns * itemsize)
 
             # ``mmap`` lets each chunk slice just its own bytes; the file's
-            # read-only mode keeps the archived baseline untouched.
-            source = open(self._base_path, "rb")
+            # read-only mode keeps the archived reference untouched.  An
+            # in-flight export always reads the reference pinned with it.
+            reference_path = record.get("reference_path") or self._base_path
+            source = open(reference_path, "rb")
             mapping = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
 
             stream = _CorrectionStream(corrections_path, itemsize, signed)
@@ -2047,8 +2628,17 @@ class GridStore:
         itemsize = record["itemsize"]
         rows = record["rows"]
         signed = bool(record["signed"])
-        big_endian = record["format"].startswith(">")
-        payload_offset = record["payload_offset"]
+        # The reference may differ in byte order and layout from the original
+        # baseline; correction values are consolidated as native ints.
+        reference_format = record.get("reference_format", record["format"])
+        big_endian = reference_format.startswith(">")
+        payload_offset = record.get(
+            "reference_payload_offset", record["payload_offset"]
+        )
+        fortran_order = record.get(
+            "reference_fortran_order",
+            record.get("fortran_order", self._fortran),
+        )
 
         typecode = _EXPORT_TYPECODES[itemsize]
         if not signed:
@@ -2057,7 +2647,7 @@ class GridStore:
         values = array.array(typecode)
         row_bytes = columns * itemsize
 
-        if not self._fortran:
+        if not fortran_order:
             start = payload_offset + row_start * row_bytes
             values.frombytes(mapping[start:start + row_count * row_bytes])
             if big_endian:
@@ -2091,6 +2681,496 @@ class GridStore:
         if sys.byteorder != "little":
             values.byteswap()
         return values.tobytes()
+
+    # ------------------------------------------------------------------
+    # Reference review and switching
+    # ------------------------------------------------------------------
+
+    def _current_artifacts(self, current):
+        """Return ``(revision, snapshot_path, snapshot_revision)`` inputs."""
+        revision = self._revision(current)
+        snapshot = _valid_snapshot_descriptor(
+            current.get("snapshot"), revision, self._state_dir
+        )
+        if snapshot is None:
+            return revision, None, 0
+        return (
+            revision,
+            os.path.join(self._state_dir, snapshot["path"]),
+            snapshot["revision"],
+        )
+
+    @staticmethod
+    def _switch_token(prefix):
+        """A scratch-file prefix unique across processes and retries."""
+        return f"{prefix}-{os.getpid()}-{os.urandom(6).hex()}"
+
+    def _spill_live_runs(self, current, tag):
+        """Spill the current state's notes into bounded sorted run files."""
+        run_paths = []
+        generation = 0
+        for source in self._live_sources(current):
+            batch = []
+            for note in source:
+                batch.append(note)
+                if len(batch) >= _SORT_RUN_RECORDS:
+                    run_path = os.path.join(
+                        self._switch_directory,
+                        f"run-{tag}-{generation:06d}.tmp",
+                    )
+                    _spill_compact_run(
+                        batch, run_path, self._itemsize, self._value_format
+                    )
+                    run_paths.append(run_path)
+                    generation += 1
+                    batch = []
+            if batch:
+                run_path = os.path.join(
+                    self._switch_directory,
+                    f"run-{tag}-{generation:06d}.tmp",
+                )
+                _spill_compact_run(
+                    batch, run_path, self._itemsize, self._value_format
+                )
+                run_paths.append(run_path)
+                generation += 1
+        return run_paths
+
+    def _live_sources(self, current):
+        """Yield the ordered streaming note sources of the current state."""
+        _revision, snapshot_path, snapshot_revision = self._current_artifacts(
+            current
+        )
+        if snapshot_path is not None:
+            yield _iter_snapshot_origin(
+                snapshot_path, self._itemsize, self._value_format
+            )
+        revision = self._revision(current)
+        for batch_revision in range(snapshot_revision + 1, revision + 1):
+            batch_path = os.path.join(
+                self._batch_directory, f"{batch_revision:08d}.bin"
+            )
+            yield _iter_batch_origin(
+                batch_path,
+                self._itemsize,
+                self._value_format,
+                batch_revision,
+            )
+
+    def _build_current_snapshot(
+        self,
+        revision,
+        snapshot_path,
+        snapshot_revision,
+        destination,
+        release=None,
+    ):
+        """External-merge the live state into a coordinate-sorted GSS2 file."""
+        current = self._read_current()
+        token = self._switch_token("merge")
+        run_paths = self._spill_live_runs(current, token)
+
+        temporary = destination + ".tmp"
+        try:
+            if not run_paths:
+                with open(temporary, "wb") as stream:
+                    stream.write(
+                        _SNAPSHOT_HEADER.pack(
+                            _SNAPSHOT_V2_MAGIC, 1, self._itemsize, 0, 0
+                        )
+                    )
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            else:
+                _merge_compact_runs(
+                    run_paths,
+                    temporary,
+                    self._itemsize,
+                    self._value_format,
+                    release=release,
+                    scratch_directory=self._switch_directory,
+                    tag=token,
+                )
+            os.replace(temporary, destination)
+        finally:
+            for run_path in run_paths:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(run_path)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
+        # The merge leaves the header revision at zero; name the state the
+        # snapshot actually covers.  A switch re-stamps it at publication.
+        self._stamp_snapshot_revision(destination, revision)
+        _fsync_directory(os.path.dirname(destination))
+
+    @staticmethod
+    def _stamp_snapshot_revision(path, revision):
+        with open(path, "r+b") as stream:
+            stream.seek(_SNAPSHOT_REVISION_OFFSET)
+            stream.write(struct.pack("<Q", revision))
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    @staticmethod
+    def _read_cell(stream, descriptor, row, column):
+        """Read one integer cell from a reference without building an Array."""
+        offset = descriptor["payload_offset"]
+        size = descriptor["itemsize"]
+        if descriptor["fortran_order"]:
+            position = offset + (column * descriptor["shape"][0] + row) * size
+        else:
+            position = offset + (row * descriptor["shape"][1] + column) * size
+        stream.seek(position)
+        (value,) = struct.unpack(descriptor["format"], exact(stream, size))
+        return value
+
+    def _open_candidate(self, path):
+        try:
+            path = os.fspath(path)
+        except TypeError as exc:
+            raise ArrayError("reference path must be a filesystem path") from exc
+        if type(path) is not str or not path:
+            raise ArrayError("reference path must be a non-empty string")
+        if not os.path.isabs(path):
+            raise ArrayError("reference path must be absolute")
+        try:
+            with open(path, "rb") as stream:
+                array = Array(stream)
+                descriptor = self._reference_descriptor(path, array)
+        except FileNotFoundError as exc:
+            raise ArrayError("reference NPY does not exist") from exc
+        except ArrayError:
+            raise
+        except OSError as exc:
+            raise ArrayError("reference NPY cannot be opened") from exc
+        if (
+            descriptor["shape"] != [self.rows, self.columns]
+            or descriptor["itemsize"] != self._itemsize
+            or descriptor["dtype"][1] != self._dtype[1]
+        ):
+            raise ArrayError(
+                "candidate reference must match the grid shape, integer "
+                "width and signedness"
+            )
+        if descriptor["path"] == self._active_reference["path"]:
+            raise ArrayError(
+                "candidate reference must be a different stable NPY path "
+                "from the active reference"
+            )
+        return descriptor
+
+    def review_reference(self, path):
+        """Review a candidate reference and return a cross-process credential.
+
+        The credential's ``conflicts`` mapping contains exactly the points
+        with an explicit correction where both the old reference value and
+        the correction differ from the candidate value.
+        """
+        candidate = self._open_candidate(path)
+        with _operation_lock(self._state_dir):
+            current = self._read_current()
+            revision = self._revision(current)
+            active_descriptor = current.get("reference")
+            if not isinstance(active_descriptor, dict):
+                active_descriptor = self._reference_descriptor(
+                    self._original_base_path
+                )
+            active_identity = self._reference_identity(active_descriptor)
+            if (
+                self._reference_identity(self._active_reference)
+                != active_identity
+            ):
+                raise ArrayError("active reference identity is inconsistent")
+
+            conflicts, origins = self._stream_conflicts(
+                current,
+                active_descriptor,
+                candidate,
+                self._switch_token("review"),
+            )
+
+            return {
+                "version": 1,
+                "revision": revision,
+                "candidate_path": candidate["path"],
+                "candidate_identity": self._reference_identity(candidate),
+                "active_path": active_descriptor["path"],
+                "active_identity": active_identity,
+                "conflicts": conflicts,
+                "origins": origins,
+            }
+
+    def _stream_conflicts(self, current, active_descriptor, candidate, tag):
+        """Compute conflict triples with bounded heap use.
+
+        The live corrections are spilled to sorted runs and merged one record
+        at a time, so only the merge heads and the (at most 4096) conflicts
+        stay resident.
+        """
+        run_paths = self._spill_live_runs(current, tag)
+        conflicts = {}
+        origins = {}
+        active_stream = open(active_descriptor["path"], "rb")
+        candidate_stream = open(candidate["path"], "rb")
+        try:
+            for coordinate, origin, corrected in _iter_merged_notes(
+                run_paths,
+                self._itemsize,
+                self._value_format,
+                self._switch_directory,
+                tag,
+            ):
+                row, column = divmod(coordinate, self.columns)
+                old_value = self._read_cell(
+                    active_stream, active_descriptor, row, column
+                )
+                candidate_value = self._read_cell(
+                    candidate_stream, candidate, row, column
+                )
+                if old_value != candidate_value and corrected != candidate_value:
+                    if len(conflicts) >= MAX_REVIEW_CONFLICTS:
+                        raise ArrayError(
+                            "reference review found more than 4096 conflicts"
+                        )
+                    conflicts[(row, column)] = (
+                        old_value,
+                        candidate_value,
+                        corrected,
+                    )
+                    origins[(row, column)] = origin
+        finally:
+            active_stream.close()
+            candidate_stream.close()
+            for run_path in run_paths:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(run_path)
+        return conflicts, origins
+
+    def _recompute_conflicts(self, current, candidate):
+        """Rebuild the conflict triple and origin maps for the live state."""
+        active_descriptor = current.get("reference")
+        if not isinstance(active_descriptor, dict):
+            active_descriptor = self._reference_descriptor(
+                self._original_base_path
+            )
+        return self._stream_conflicts(
+            current,
+            active_descriptor,
+            candidate,
+            self._switch_token("recheck"),
+        )
+
+    @staticmethod
+    def _stale():
+        return ReferenceError(
+            "stale",
+            "reference review credential no longer matches the live state",
+        )
+
+    def _validate_credential(self, review):
+        if not isinstance(review, dict) or review.get("version") != 1:
+            raise ArrayError("invalid reference review credential")
+        conflicts = review.get("conflicts")
+        origins = review.get("origins")
+        if not isinstance(conflicts, dict) or not isinstance(origins, dict):
+            raise ArrayError("invalid reference review credential")
+        for key, triple in conflicts.items():
+            if (
+                not isinstance(key, tuple)
+                or len(key) != 2
+                or type(key[0]) is not int
+                or type(key[1]) is not int
+            ):
+                raise ArrayError("invalid reference review credential")
+            if (
+                not isinstance(triple, tuple)
+                or len(triple) != 3
+                or any(type(part) is not int for part in triple)
+            ):
+                raise ArrayError("invalid reference review credential")
+            if type(origins.get(key)) is not int:
+                raise ArrayError("invalid reference review credential")
+        if type(review.get("candidate_path")) is not str:
+            raise ArrayError("invalid reference review credential")
+        return review
+
+    def _validate_choices(self, choices, conflicts):
+        if not isinstance(choices, dict):
+            raise ArrayError("choices must be a mapping of conflict points")
+        if set(choices) != set(conflicts):
+            raise ArrayError(
+                "choices must cover exactly the credential's conflict points"
+            )
+        for key, decision in choices.items():
+            if decision not in ("keep", "release"):
+                raise ArrayError("each choice must be 'keep' or 'release'")
+
+    def _check_credential_freshness(self, review, current):
+        active_descriptor = current.get("reference")
+        if not isinstance(active_descriptor, dict):
+            active_descriptor = self._reference_descriptor(
+                self._original_base_path
+            )
+        if review.get("active_path") != active_descriptor["path"]:
+            raise self._stale()
+        if (
+            review.get("active_identity")
+            != self._reference_identity(active_descriptor)
+        ):
+            raise self._stale()
+        candidate_path = review["candidate_path"]
+        try:
+            with open(candidate_path, "rb") as stream:
+                candidate_array = Array(stream)
+                candidate = self._reference_descriptor(
+                    candidate_path, candidate_array
+                )
+        except (OSError, ArrayError):
+            raise self._stale() from None
+        if (
+            candidate["path"] != review.get("candidate_path")
+            or self._reference_identity(candidate)
+            != review.get("candidate_identity")
+        ):
+            raise self._stale()
+        if (
+            candidate["shape"] != [self.rows, self.columns]
+            or candidate["itemsize"] != self._itemsize
+            or candidate["dtype"][1] != self._dtype[1]
+        ):
+            raise self._stale()
+        return candidate
+
+    def _append_reference_history(self, revision, descriptor):
+        history = list(self._reference_history)
+        history.append(
+            {"since_revision": revision, "reference": descriptor}
+        )
+        _write_json_atomic(self._references_path, history)
+        self._reference_history = history
+
+    def switch_reference(self, path, review, choices, *, checkpoint=None):
+        """Adopt a new reference while keeping still-valid corrections.
+
+        Returns the new revision number.  ``release`` choices remove the
+        explicit correction at a conflict point so it follows the reference
+        from now on; ``keep`` preserves every other correction unchanged.
+        A stale credential raises :class:`ReferenceError` and consumes no
+        revision.
+        """
+        if checkpoint is not None and not callable(checkpoint):
+            raise ArrayError("checkpoint must be callable")
+        review = self._validate_credential(review)
+        self._validate_choices(choices, review["conflicts"])
+        # The candidate path argument must agree with the credential.
+        try:
+            switch_path = os.path.abspath(os.fspath(path))
+        except TypeError as exc:
+            raise ArrayError("reference path must be a filesystem path") from exc
+        if switch_path != review["candidate_path"]:
+            raise ArrayError(
+                "switch path must match the credential's candidate path"
+            )
+
+        candidate = self._check_credential_freshness(
+            review, self._read_current()
+        )
+
+        release = {
+            row * self.columns + column
+            for (row, column), decision in choices.items()
+            if decision == "release"
+        }
+
+        # Phase 1: validate and prepare while holding the operation lock.
+        stage_token = self._switch_token("stage")
+        stage_relative = f"{SWITCH_DIRECTORY}/pending-{stage_token}.bin"
+        stage_path = os.path.join(self._state_dir, stage_relative)
+        with _operation_lock(self._state_dir):
+            current = self._read_current()
+            candidate = self._check_credential_freshness(review, current)
+            conflicts, origins = self._recompute_conflicts(current, candidate)
+            if conflicts != review["conflicts"] or origins != review["origins"]:
+                raise self._stale()
+
+            revision = self._revision(current)
+            _base, snapshot_path, snapshot_revision = self._current_artifacts(current)
+            self._build_current_snapshot(
+                revision,
+                snapshot_path,
+                snapshot_revision,
+                stage_path,
+                release=release,
+            )
+            prepared = {
+                "revision": revision,
+                "stage_path": stage_path,
+                "candidate": candidate,
+            }
+
+        # The checkpoint runs while the new revision is not yet visible:
+        # other processes may commit, open views and reclaim in the meantime.
+        if checkpoint is not None:
+            checkpoint()
+
+        # Phase 2: re-validate against everything that happened meanwhile and
+        # publish atomically.  Preparation is rebuilt when commits advanced.
+        published = False
+        try:
+            with _operation_lock(self._state_dir):
+                current = self._read_current()
+                candidate = self._check_credential_freshness(review, current)
+                conflicts, origins = self._recompute_conflicts(current, candidate)
+                if conflicts != review["conflicts"] or origins != review["origins"]:
+                    raise self._stale()
+
+                live_revision = self._revision(current)
+                if live_revision != prepared["revision"]:
+                    _base2, live_snapshot_path, live_snapshot_revision = (
+                        self._current_artifacts(current)
+                    )
+                    self._build_current_snapshot(
+                        live_revision,
+                        live_snapshot_path,
+                        live_snapshot_revision,
+                        stage_path,
+                        release=release,
+                    )
+                new_revision = live_revision + 1
+                snapshot_relative = (
+                    f"{SNAPSHOT_DIRECTORY}/snap-{new_revision:08d}.bin"
+                )
+                final_snapshot_path = os.path.join(
+                    self._state_dir, snapshot_relative
+                )
+                self._stamp_snapshot_revision(stage_path, new_revision)
+                os.replace(stage_path, final_snapshot_path)
+                _fsync_directory(self._snapshot_directory)
+
+                new_current = {
+                    "schema": GRID_STORE_SCHEMA,
+                    "revision": new_revision,
+                    "snapshot": {
+                        "path": snapshot_relative,
+                        "revision": new_revision,
+                    },
+                    "latest_batch": current.get("latest_batch"),
+                    "reference": candidate,
+                }
+                _write_json_atomic(self._current_path, new_current)
+                self._append_reference_history(new_revision, candidate)
+                self._active_reference = candidate
+                self._base_path = candidate["path"]
+                self._fortran = candidate["fortran_order"]
+                self._payload_offset = candidate["payload_offset"]
+                published = True
+                return new_revision
+        finally:
+            if not published:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(stage_path)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(stage_path + ".tmp")
 
     def close(self):
         """Release resources owned by the store object (there are none long-lived)."""
