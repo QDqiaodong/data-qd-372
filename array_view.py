@@ -3196,4 +3196,14 @@ def __getattr__(name):
         from survey_pair import SurveyPair
 
         return SurveyPair
+    if name == "LevelSurvey":
+        import sys
+        from pathlib import Path
+
+        project_directory = str(Path(__file__).resolve().parent)
+        if project_directory not in sys.path:
+            sys.path.insert(0, project_directory)
+        from level_survey import LevelSurvey
+
+        return LevelSurvey
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
