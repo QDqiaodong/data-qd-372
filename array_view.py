@@ -3,6 +3,7 @@ import array
 import ast
 import contextlib
 import heapq
+import io
 import json
 import mmap
 import os
@@ -13,9 +14,16 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 MAX_HEADER = 4096
 MAX_VALUES = 65536
+
+# Tiled archives split the grid into 32 by 32 blocks; each block is an
+# independent NPY and its directory entry points at a bounded byte run.
+TILE_SIZE = 32
+MAX_TILE_BYTES = 12300
+MAX_GRID_DIMENSION = 512
 FORMATS = {1: 'b', 2: 'h', 4: 'i', 8: 'q'}
 
 GRID_STORE_SCHEMA = 1
@@ -133,6 +141,304 @@ class Array:
     def _line(self, start, count):
         self.stream.seek(self.offset + start * self.size)
         return tuple(value for value, in struct.iter_unpack(self.fmt, exact(self.stream, count * self.size)))
+
+
+_TILE_HEADER = struct.Struct("<4sHH")
+_TILE_ENTRY = struct.Struct("<III")
+# One byte per cell: 0 unknown, 1 trusted and inside the ceiling, 2 trusted
+# but above the ceiling.  Translation yields the cells a route may use.
+_TRUSTED_CELLS = bytes([1 if x == 1 else 0 for x in range(256)])
+_UNKNOWN_PASSABLE = bytes([1 if x < 2 else 0 for x in range(256)])
+# Padding cells are marked 3 so neither map admits them.
+
+
+class TileGrid:
+    """Window reads and passage checks over a tiled ``TGA1`` NPY archive.
+
+    Construction reads only the fixed header and the directory.  Tile
+    payloads stay on the source until a window actually touches them, and a
+    tile that is short, fails its CRC-32 or is not a valid NPY with the
+    expected shape simply contributes ``None`` cells.
+    """
+
+    def __init__(self, stream):
+        self.stream = stream
+        stream.seek(0)
+        try:
+            prefix = exact(stream, _TILE_HEADER.size)
+        except ArrayError:
+            raise ArrayError('truncated tile archive header') from None
+        magic, rows, columns = _TILE_HEADER.unpack(bytes(prefix))
+        if magic != b'TGA1':
+            raise ArrayError('expected a TGA1 archive')
+        if not (1 <= rows <= MAX_GRID_DIMENSION
+                and 1 <= columns <= MAX_GRID_DIMENSION):
+            raise ArrayError('tile archive dimensions are out of range')
+        self.rows = rows
+        self.columns = columns
+        self.tile_rows = (rows + TILE_SIZE - 1) // TILE_SIZE
+        self.tile_columns = (columns + TILE_SIZE - 1) // TILE_SIZE
+        count = self.tile_rows * self.tile_columns
+        directory_end = _TILE_HEADER.size + count * _TILE_ENTRY.size
+        try:
+            raw = exact(stream, count * _TILE_ENTRY.size)
+        except ArrayError:
+            raise ArrayError('truncated tile directory') from None
+
+        entries = []
+        expected = directory_end
+        for offset, length, crc in _TILE_ENTRY.iter_unpack(bytes(raw)):
+            if not 1 <= length <= MAX_TILE_BYTES:
+                raise ArrayError('invalid tile length')
+            if offset != expected:
+                raise ArrayError('invalid tile directory layout')
+            entries.append((offset, length, crc))
+            expected += length
+        self.entries = entries
+        self.declared_end = expected
+
+        stream.seek(0, 2)
+        self.file_length = stream.tell()
+        if self.file_length < directory_end:
+            raise ArrayError('truncated tile directory')
+        if self.file_length > self.declared_end:
+            raise ArrayError('bytes follow the last declared tile')
+
+    # -- tiled payload access ---------------------------------------------
+
+    def _tile_shape(self, tile_row, tile_column):
+        top = tile_row * TILE_SIZE
+        left = tile_column * TILE_SIZE
+        return min(TILE_SIZE, self.rows - top), min(TILE_SIZE, self.columns - left)
+
+    def _tile_values(self, tile_row, tile_column):
+        """Decode one tile, or return ``None`` when it must be unknown."""
+        entry = self.entries[tile_row * self.tile_columns + tile_column]
+        offset, length, crc = entry
+        if self.file_length < offset + length:
+            return None
+        try:
+            self.stream.seek(offset)
+            data = exact(self.stream, length)
+        except ArrayError:
+            return None
+        if zlib.crc32(data) != crc:
+            return None
+        expected = self._tile_shape(tile_row, tile_column)
+        try:
+            tile = Array(io.BytesIO(bytes(data)))
+            if (tile.rows, tile.columns) != expected:
+                return None
+            return tile.read(0, 0, expected[0], expected[1])
+        except ArrayError:
+            return None
+
+    def _window(self, top, left, height, width):
+        values = [[None] * width for _ in range(height)]
+        first_row = top // TILE_SIZE
+        last_row = (top + height - 1) // TILE_SIZE
+        first_column = left // TILE_SIZE
+        last_column = (left + width - 1) // TILE_SIZE
+        for tile_row in range(first_row, last_row + 1):
+            tile_top = tile_row * TILE_SIZE
+            tile_height, _ = self._tile_shape(tile_row, 0)
+            for tile_column in range(first_column, last_column + 1):
+                tile_left = tile_column * TILE_SIZE
+                _, tile_width = self._tile_shape(0, tile_column)
+                tile = self._tile_values(tile_row, tile_column)
+                if tile is None:
+                    continue
+                row_start = max(top, tile_top)
+                row_stop = min(top + height, tile_top + tile_height)
+                column_start = max(left, tile_left)
+                column_stop = min(left + width, tile_left + tile_width)
+                for row in range(row_start, row_stop):
+                    source = tile[row - tile_top]
+                    target = values[row - top]
+                    for column in range(column_start, column_stop):
+                        target[column - left] = source[column - tile_left]
+        return tuple(tuple(row) for row in values)
+
+    def read(self, top, left, height, width):
+        if (any(type(x) is not int or x < 0 for x in (top, left, height, width))
+                or top + height > self.rows or left + width > self.columns
+                or height > MAX_VALUES or width > MAX_VALUES or height * width > MAX_VALUES):
+            raise ArrayError('window out of bounds or exceeds value limit')
+        if not width or not height:
+            return tuple(() for _ in range(height))
+        return self._window(top, left, height, width)
+
+    # -- passage checks ----------------------------------------------------
+
+    @staticmethod
+    def _cell(point, name):
+        try:
+            row, column = point
+        except (TypeError, ValueError):
+            raise ArrayError(f'{name} must be a pair of cell coordinates') from None
+        if type(row) is not int or type(column) is not int:
+            raise ArrayError(f'{name} must be a pair of cell coordinates')
+        return row, column
+
+    def _state(self, ceiling):
+        """Scan every tile once into a per-cell byte map."""
+        columns = self.columns
+        state = bytearray(self.rows * columns)
+        for tile_row in range(self.tile_rows):
+            tile_top = tile_row * TILE_SIZE
+            for tile_column in range(self.tile_columns):
+                tile_left = tile_column * TILE_SIZE
+                tile_height, tile_width = self._tile_shape(tile_row, tile_column)
+                tile = self._tile_values(tile_row, tile_column)
+                if tile is None:
+                    continue
+                base = tile_top * columns + tile_left
+                for row in range(tile_height):
+                    values = tile[row]
+                    start = base + row * columns
+                    for column in range(tile_width):
+                        state[start + column] = 1 if values[column] <= ceiling else 2
+        return state
+
+    def _two_paths(self, allowed, start, end):
+        """Return whether two internally cell-disjoint routes exist.
+
+        ``allowed`` is ``state`` over the grid padded with one impassable
+        row and column on every side, so neighbour walks need no bounds
+        checks.  Each real cell has unit capacity except the two endpoints,
+        which may be shared by both routes.  For an outgoing arc from a cell,
+        ``flow`` records which neighbouring arcs are saturated; ``used``
+        records the spent internal arc from a cell's in-node to its out-node.
+        """
+        stride = self.columns + 2
+        width = stride * (self.rows + 2)
+        source = 2 * start + 1  # out-node of the start cell
+        sink = 2 * end          # in-node of the end cell
+        flow = bytearray(width)
+        used = bytearray(width)
+        parent = array.array('i', [-1]) * (2 * width)
+        queue = array.array('i')
+        seen = bytearray(2 * width)
+        for _ in range(2):
+            seen[:] = bytes(2 * width)
+            del queue[:]
+            seen[source] = 1
+            parent[source] = source
+            queue.append(source)
+            index = 0
+            found = False
+            while index < len(queue):
+                node = queue[index]
+                index += 1
+                if node == sink:
+                    found = True
+                    break
+                cell = node >> 1
+                if node & 1:
+                    # Leave the cell for a neighbour, or retrace the cell's
+                    # own spent internal arc back to its in-node.
+                    flags = flow[cell]
+                    for neighbour, bit in ((cell - stride, 1), (cell + stride, 2),
+                                           (cell - 1, 4), (cell + 1, 8)):
+                        if (neighbour < width and not flags & bit
+                                and allowed[neighbour]):
+                            other = 2 * neighbour
+                            if not seen[other]:
+                                seen[other] = 1
+                                parent[other] = node
+                                queue.append(other)
+                    if used[cell]:
+                        other = node - 1
+                        if not seen[other]:
+                            seen[other] = 1
+                            parent[other] = node
+                            queue.append(other)
+                else:
+                    # Enter the cell: spend its internal arc (unless it is an
+                    # endpoint), or retrace an inbound neighbouring arc.
+                    if (allowed[cell]
+                            and (cell == start or cell == end or not used[cell])):
+                        other = node + 1
+                        if not seen[other]:
+                            seen[other] = 1
+                            parent[other] = node
+                            queue.append(other)
+                    for neighbour, flag in ((cell - 1, 8), (cell + 1, 4),
+                                            (cell - stride, 2),
+                                            (cell + stride, 1)):
+                        if 0 <= neighbour < width and flow[neighbour] & flag:
+                            other = 2 * neighbour + 1
+                            if not seen[other]:
+                                seen[other] = 1
+                                parent[other] = node
+                                queue.append(other)
+            if not found:
+                return False
+            node = sink
+            while node != source:
+                previous = parent[node]
+                if previous & 1:
+                    origin = previous >> 1
+                    destination = node >> 1
+                    if origin == destination:
+                        used[origin] = 0
+                    else:
+                        flow[origin] ^= self._arc_flag(origin, destination, stride)
+                else:
+                    destination = previous >> 1
+                    origin = node >> 1
+                    if origin == destination:
+                        used[origin] = 1
+                    else:
+                        flow[origin] ^= self._arc_flag(origin, destination, stride)
+                node = previous
+        return True
+
+    @staticmethod
+    def _arc_flag(origin, destination, stride):
+        difference = origin - destination
+        if difference == stride:
+            return 1
+        if difference == -stride:
+            return 2
+        if difference == 1:
+            return 4
+        return 8
+
+    def passage(self, start, end, ceiling):
+        start_row, start_column = self._cell(start, 'start')
+        end_row, end_column = self._cell(end, 'end')
+        for row, column, name in ((start_row, start_column, 'start'),
+                                  (end_row, end_column, 'end')):
+            if not (0 <= row < self.rows and 0 <= column < self.columns):
+                raise ArrayError(f'{name} is outside the grid')
+        if (start_row, start_column) == (end_row, end_column):
+            raise ArrayError('start and end must differ')
+        if abs(start_row - end_row) + abs(start_column - end_column) == 1:
+            raise ArrayError('start and end must not be adjacent')
+        if type(ceiling) is not int or not -(1 << 63) <= ceiling <= (1 << 64) - 1:
+            raise ArrayError('ceiling is not an integer a native type can hold')
+        state = self._state(ceiling)
+        stride = self.columns + 2
+        start = (start_row + 1) * stride + start_column + 1
+        end = (end_row + 1) * stride + end_column + 1
+        # State is mapped into a padded copy so the solver can walk past the
+        # border without bounds checks; padding cells remain not allowed.
+        padded = bytearray([3]) * (stride * (self.rows + 2))
+        for row in range(self.rows):
+            begin = row * self.columns
+            target = (row + 1) * stride + 1
+            padded[target:target + self.columns] = state[begin:begin + self.columns]
+        trusted = padded.translate(_TRUSTED_CELLS)
+        if trusted[start] and trusted[end]:
+            # Only build the looser passability map when distrust matters;
+            # that keeps the peak small for a clear verdict.
+            if self._two_paths(trusted, start, end):
+                return 'clear'
+        passable = padded.translate(_UNKNOWN_PASSABLE)
+        if passable[start] and passable[end] and self._two_paths(passable, start, end):
+            return 'unknown'
+        return 'blocked'
 
 
 def _write_all(fd, data):

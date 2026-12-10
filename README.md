@@ -20,6 +20,18 @@ pair.publish(
 
 `publish` writes an atomic, independent little-endian C-order NPY using `<i8>` when any selected value is negative and `<u8>` otherwise. `ExportError.code` is `missing`, `approval`, or `range`. The acceptance tests in `test_survey_pair.py` cover mixed C/Fortran truncated grids, identical raw bits decoded as `-1` and `2**64-1`, approval selection, atomic failure preservation, old `Array` readback, and a 1536×1536 publish with seek/read/tracemalloc limits.
 
+## Tiled archives and two-route passage checks
+
+`TileGrid(seekable_binary_stream)` reads a `TGA1` archive: four magic bytes, the grid rows and columns as little-endian `u16` (1–512), then a directory and the tiled NPY payloads. The grid is split into 32×32 blocks, with partial blocks on the right and bottom edges. Directory entries are little-endian `u32` absolute file offsets, byte lengths and CRC-32 (IEEE) values, listed block by block from top to bottom and left to right. Blocks never overlap, payloads start immediately after the directory and each declares 1–12,300 bytes. The directory must be readable on its own and the file may be missing its tail after the directory.
+
+`read(top, left, height, width)` follows `Array` coordinates, empty-window rules and the window value limit; every cell is returned exactly or as `None` when its block is unknown. Each block is an independent NPY with its own endianness, integer type and layout, but its shape must match its region. A block whose bytes are short, whose CRC-32 differs, or whose NPY header is invalid or has the wrong shape makes all of its cells unknown; other blocks still read normally.
+
+`passage(start, end, ceiling)` returns `clear`, `unknown` or `blocked`. `start` and `end` are distinct, non-adjacent cell coordinates inside the grid, and `ceiling` is an exact integer representable by a native NPY integer type. Routes move between four-neighbour cells without repeating any cell; two routes may share only the start and end cells, which must also respect the ceiling. `clear` means two routes exist using only trusted cells at or below the ceiling. `unknown` means that is impossible, but two routes exist if unknown cells are treated as passable. `blocked` means even that fails. Calls are independent, so reads and passage checks can alternate after a block is found corrupt.
+
+A 512×512 eight-byte archive can be opened and have one non-empty window on one block read while the stream returns at most 16 KiB in total, directory included. For the same size archive with one full-width high band crossed by two qualifying gaps, building the grid and returning the first `passage` verdict adds at most 8 MiB to the Python heap peak, measured with `tracemalloc`.
+
+The acceptance tests in `test_tile_grid.py` use two corridors crossing block boundaries with a central shortcut; the shortcut would occupy one end of each corridor, yet the two independent channels are still confirmed. After corrupting one block, healthy windows keep their values, the broken window is unknown and passage becomes `unknown`. Restricting a healthy endpoint to a single neighbour makes it `blocked`. Full-size band archives confirm both gaps release and independently check the local read volume and the whole-grid passage heap peak.
+
 ## Online Grid corrections and reclamation
 
 `array_view.GridStore(base_path, state_dir)` keeps an immutable archived NPY baseline and a separate, process-safe correction state directory. The baseline is opened read-only and its bytes are never changed.
